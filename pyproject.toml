@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dsv41-train"
+version = "0.1.0"
+description = "Local LoRA SFT suite for DeepSeek-V4.1-Flash-1017 on 8x NVIDIA DGX Spark"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Exploit Intel", email = "dev@exploit-intel.com"}]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/exploitintel/dsv41-train"
+Repository = "https://github.com/exploitintel/dsv41-train"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+dsv41-train = "dsv41_train.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["dsv41_train*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

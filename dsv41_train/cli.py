@@ -1,0 +1,424 @@
+"""CLI entry point for dsv41-train: plan, smoke-test, and Gate 0 fabric/loader check."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .config import DeepSeekV41Config, TrainConfig, estimate_memory_gib
+from .dataset import load_report, make_tinker_render_fn, run_smoke_test
+from .fabric import barrier, destroy_distributed, init_distributed, run_fabric_gate
+from .gate1 import run_gate1
+from .gate2 import run_gate2
+from .gate3 import run_gate3
+from .loader import build_load_plan, load_rank_weights
+from .sharding import lora_target_map
+from .trainer import run_training
+
+
+def _cmd_plan(args: argparse.Namespace) -> int:
+    model_cfg = (
+        DeepSeekV41Config.from_model_dir(args.model_dir)
+        if args.model_dir
+        else DeepSeekV41Config()
+    )
+    train_cfg = TrainConfig(
+        world_size=args.world_size,
+        max_seq_len=args.max_seq_len,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        batch_size=args.batch_size,
+        epochs=args.epochs,
+        checkpoint_segment_layers=args.checkpoint_segment_layers,
+        available_gib_per_node=args.available_gib,
+    )
+    est = estimate_memory_gib(model_cfg, train_cfg, seq_len=args.seq_len)
+    targets = lora_target_map(
+        model_cfg, train_attn=train_cfg.train_attn, train_unembed=train_cfg.train_unembed
+    )
+    out = {
+        "model": "DeepSeek-V4.1-Flash-1017",
+        "lora_target_tensors": len(targets),
+        "lora_adapter_tensors": 2 * len(targets),
+        "memory_plan": est.to_dict(),
+    }
+    if args.model_dir and (Path(args.model_dir) / "model.safetensors.index.json").is_file():
+        lp = build_load_plan(args.model_dir, rank=0, world_size=args.world_size, cfg=model_cfg)
+        out["rank0_load_plan"] = {
+            "total_index_keys": lp.total_index_keys,
+            "loaded_keys": lp.loaded_keys,
+            "shards_touched": len(lp.by_shard),
+            "policy_counts": lp.policy_counts,
+        }
+    print(json.dumps(out, indent=2))
+    return 0 if est.fits else 2
+
+
+def _cmd_smoke_test(args: argparse.Namespace) -> int:
+    report = load_report(args.data_dir, args.name)
+    render_fn = None
+    expected_rendering = None
+    if args.render:
+        render_fn, expected_rendering = make_tinker_render_fn(
+            report.model, preserve_thinking=True
+        )
+    summary = run_smoke_test(
+        args.data_dir,
+        args.name,
+        batch_size=args.batch_size,
+        epochs=args.epochs,
+        render_fn=render_fn,
+        expected_rendering=expected_rendering,
+    )
+    # Include memory plan sized to max observed row length (or report.max_len when unrendered).
+    peak_seq = report.max_len
+    if args.render:
+        peak_seq = max(
+            summary["splits"]["train"]["length_percentiles"]["max"],
+            summary["splits"]["val"]["length_percentiles"]["max"],
+        )
+    est = estimate_memory_gib(
+        DeepSeekV41Config(),
+        TrainConfig(world_size=args.world_size, max_seq_len=report.max_len),
+        seq_len=max(1, peak_seq),
+    )
+    summary["memory_plan"] = est.to_dict()
+    print(json.dumps(summary, indent=2))
+    if not est.fits:
+        print("SMOKE TEST MEMORY PLAN REFUSED", file=sys.stderr)
+        return 2
+    print("SMOKE TEST OK")
+    return 0
+
+
+def _cmd_gate0(args: argparse.Namespace) -> int:
+    ctx = init_distributed(device=args.device, timeout_s=args.timeout_s)
+    try:
+        model_cfg = DeepSeekV41Config.from_model_dir(args.model_dir)
+        model_cfg.validate_ep_alignment(ctx.world_size)
+        fabric_res = run_fabric_gate(
+            ctx,
+            allreduce_mb=args.allreduce_mb,
+            alltoall_tokens=args.alltoall_tokens,
+            hidden_size=model_cfg.hidden_size,
+            iters=args.iters,
+        )
+        load_res = None
+        verdict = "pass"
+        failures: list[str] = []
+        if not args.skip_load:
+            loaded = load_rank_weights(
+                args.model_dir,
+                ctx.rank,
+                ctx.world_size,
+                model_cfg,
+                device=ctx.device,
+            )
+            load_res = loaded.summary()
+            if loaded.total_gib > args.max_load_gib:
+                verdict = "fail"
+                failures.append(
+                    f"loaded {loaded.total_gib:.2f} GiB > max_load_gib {args.max_load_gib:.2f}"
+                )
+            if ctx.device.startswith("cuda") and loaded.cuda_reserved_gib > args.max_load_gib:
+                verdict = "fail"
+                failures.append(
+                    f"cuda_reserved {loaded.cuda_reserved_gib:.2f} GiB > max_load_gib {args.max_load_gib:.2f}"
+                )
+            avail_after = loaded.mem_after_gib.get("MemAvailable")
+            if avail_after is not None and avail_after < args.min_avail_after_gib:
+                verdict = "fail"
+                failures.append(
+                    f"MemAvailable after load {avail_after:.2f} GiB < min_avail_after_gib {args.min_avail_after_gib:.2f}"
+                )
+            if loaded.cgroup_swap_bytes is not None and loaded.cgroup_swap_bytes > 0:
+                verdict = "fail"
+                failures.append(f"cgroup_swap_bytes={loaded.cgroup_swap_bytes} > 0")
+            if loaded.pswpout_delta is not None and loaded.pswpout_delta > 256:
+                verdict = "fail"
+                failures.append(f"pswpout_delta={loaded.pswpout_delta} > 256")
+            if loaded.pswpin_delta is not None and loaded.pswpin_delta > 1024:
+                verdict = "fail"
+                failures.append(f"pswpin_delta={loaded.pswpin_delta} > 1024")
+            del loaded
+
+        # Synchronize before teardown so rank 0 does not close TCPStore while slower ranks still load.
+        barrier(ctx)
+
+        record = {
+            "gate": "gate0",
+            "rank": ctx.rank,
+            "world_size": ctx.world_size,
+            "fabric": fabric_res,
+            "load": load_res,
+            "failures": failures,
+            "verdict": verdict,
+        }
+        print(json.dumps(record), flush=True)
+        return 0 if verdict == "pass" else 3
+    finally:
+        destroy_distributed()
+
+
+def _cmd_gate1(args: argparse.Namespace) -> int:
+    ctx = init_distributed(device=args.device, timeout_s=args.timeout_s)
+    try:
+        record = run_gate1(
+            ctx,
+            model_dir=args.model_dir,
+            tokens_jsonl=args.tokens_jsonl,
+            max_rows=args.max_rows,
+            max_seq_len=args.max_seq_len,
+            backend=args.backend,
+            expected_mean_nll=args.expected_nll,
+            tolerance_nats=args.tolerance_nats,
+            check_zero_lora=not args.no_zero_lora_check,
+            allow_synthetic_engram=args.allow_synthetic_engram,
+        )
+        print(json.dumps(record), flush=True)
+        return 0 if record["verdict"] == "pass" else 3
+    finally:
+        destroy_distributed()
+
+
+def _cmd_gate2(args: argparse.Namespace) -> int:
+    ctx = init_distributed(device=args.device, timeout_s=args.timeout_s)
+    try:
+        record = run_gate2(
+            ctx,
+            model_dir=args.model_dir,
+            seq_len=args.seq_len,
+            checkpoint_segment_layers=args.checkpoint_segment_layers,
+            backend=args.backend,
+            lora_rank=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            min_cosine=args.min_cosine,
+            allow_synthetic_engram=args.allow_synthetic_engram,
+        )
+        print(json.dumps(record), flush=True)
+        return 0 if record["verdict"] == "pass" else 3
+    finally:
+        destroy_distributed()
+
+
+def _cmd_gate3(args: argparse.Namespace) -> int:
+    ctx = init_distributed(device=args.device, timeout_s=args.timeout_s)
+    try:
+        record = run_gate3(
+            ctx,
+            model_dir=args.model_dir,
+            seq_len=args.seq_len,
+            checkpoint_segment_layers=args.checkpoint_segment_layers,
+            backend=args.backend,
+            lora_rank=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            max_mem_gib=args.max_mem_gib,
+            allow_synthetic_engram=args.allow_synthetic_engram,
+        )
+        print(json.dumps(record), flush=True)
+        return 0 if record["verdict"] == "pass" else 3
+    finally:
+        destroy_distributed()
+
+
+def _cmd_train(args: argparse.Namespace) -> int:
+    ctx = init_distributed(device=args.device, timeout_s=args.timeout_s)
+    try:
+        train_cfg = TrainConfig(
+            world_size=ctx.world_size,
+            max_seq_len=args.max_seq_len,
+            lora_rank=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            train_attn=not args.no_train_attn,
+            train_unembed=not args.no_train_unembed,
+            train_mlp=False,
+            batch_size=args.batch_size,
+            epochs=args.epochs,
+            learning_rate=args.lr,
+            lr_schedule=args.lr_schedule,
+            loss_weighting=args.loss_weighting,
+            max_grad_norm=args.max_grad_norm,
+            checkpoint_segment_layers=args.checkpoint_segment_layers,
+            moe_chunk_tokens=args.moe_chunk_tokens,
+            ce_chunk_tokens=args.ce_chunk_tokens,
+            seed=args.seed,
+            available_gib_per_node=args.available_gib,
+        )
+        record = run_training(
+            ctx,
+            model_dir=args.model_dir,
+            output_dir=args.output_dir,
+            train_cfg=train_cfg,
+            data_dir=args.data_dir,
+            dataset_name=args.name,
+            train_tokens_jsonl=args.train_tokens_jsonl,
+            val_tokens_jsonl=args.val_tokens_jsonl,
+            resume_from=args.resume_from,
+            backend=args.backend,
+            warmup_steps=args.warmup_steps,
+            eval_every=args.eval_every,
+            save_every=args.save_every,
+            max_steps=args.max_steps,
+            allow_synthetic_engram=args.allow_synthetic_engram,
+            wandb_project=args.wandb_project,
+            wandb_run_name=args.wandb_run_name,
+        )
+        if ctx.rank == 0:
+            print(json.dumps(record, indent=2), flush=True)
+        return 0
+    finally:
+        destroy_distributed()
+
+
+def _cmd_merge(args: argparse.Namespace) -> int:
+    from .peft_io import merge_peft_adapter
+
+    report = merge_peft_adapter(
+        base_dir=args.base_dir,
+        adapter_dir=args.adapter_dir,
+        out_dir=args.output_dir,
+        only_shard=args.only_shard,
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="dsv41-train", description="DeepSeek-V4.1-Flash-1017 local LoRA trainer")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_plan = sub.add_parser("plan", help="Check EP/VP alignment and 256K unified-memory plan (no GPU)")
+    p_plan.add_argument("--model-dir", type=Path, help="Optional checkpoint dir containing config.json + index")
+    p_plan.add_argument("--world-size", type=int, default=8)
+    p_plan.add_argument("--max-seq-len", type=int, default=262_144)
+    p_plan.add_argument("--seq-len", type=int, default=243_042)
+    p_plan.add_argument("--lora-rank", type=int, default=32)
+    p_plan.add_argument("--lora-alpha", type=float, default=64.0)
+    p_plan.add_argument("--batch-size", type=int, default=4)
+    p_plan.add_argument("--epochs", type=int, default=2)
+    p_plan.add_argument("--checkpoint-segment-layers", type=int, default=4)
+    p_plan.add_argument("--available-gib", type=float, default=112.0)
+    p_plan.set_defaults(func=_cmd_plan)
+
+    p_smoke = sub.add_parser("smoke-test", help="Verify tinker-ai-skill dataset hashes, provenance, and memory plan")
+    p_smoke.add_argument("--data-dir", type=Path, required=True)
+    p_smoke.add_argument("--name", required=True)
+    p_smoke.add_argument("--world-size", type=int, default=8)
+    p_smoke.add_argument("--batch-size", type=int, default=4)
+    p_smoke.add_argument("--epochs", type=int, default=2)
+    p_smoke.add_argument("--render", action="store_true", help="Render every row via tinker-cookbook")
+    p_smoke.set_defaults(func=_cmd_smoke_test)
+
+    p_g0 = sub.add_parser("gate0", help="Run Gate 0: 8-Spark NCCL fabric check + sharded 1017 load")
+    p_g0.add_argument("--model-dir", type=Path, required=True)
+    p_g0.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    p_g0.add_argument("--skip-load", action="store_true", help="Run NCCL fabric check only")
+    p_g0.add_argument("--allreduce-mb", type=int, default=74)
+    p_g0.add_argument("--alltoall-tokens", type=int, default=8_192)
+    p_g0.add_argument("--iters", type=int, default=5)
+    p_g0.add_argument("--max-load-gib", type=float, default=78.0)
+    p_g0.add_argument("--min-avail-after-gib", type=float, default=20.0)
+    p_g0.add_argument("--timeout-s", type=int, default=300)
+    p_g0.set_defaults(func=_cmd_gate0)
+
+    p_g1 = sub.add_parser("gate1", help="Run Gate 1: 40-layer forward NLL + zero-init LoRA parity")
+    p_g1.add_argument("--model-dir", type=Path, required=True)
+    p_g1.add_argument("--tokens-jsonl", type=Path, required=True)
+    p_g1.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    p_g1.add_argument("--backend", choices=["torch_ref", "sm121"], default="sm121")
+    p_g1.add_argument("--max-rows", type=int, default=4)
+    p_g1.add_argument("--max-seq-len", type=int, default=4_096)
+    p_g1.add_argument("--expected-nll", type=float, default=None)
+    p_g1.add_argument("--tolerance-nats", type=float, default=5e-3)
+    p_g1.add_argument("--no-zero-lora-check", action="store_true")
+    p_g1.add_argument("--allow-synthetic-engram", action="store_true")
+    p_g1.add_argument("--timeout-s", type=int, default=600)
+    p_g1.set_defaults(func=_cmd_gate1)
+
+    p_g2 = sub.add_parser("gate2", help="Run Gate 2: segment-checkpointed vs uncheckpointed gradient parity")
+    p_g2.add_argument("--model-dir", type=Path, required=True)
+    p_g2.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    p_g2.add_argument("--backend", choices=["torch_ref", "sm121"], default="sm121")
+    p_g2.add_argument("--seq-len", type=int, default=1_024)
+    p_g2.add_argument("--checkpoint-segment-layers", type=int, default=4)
+    p_g2.add_argument("--lora-rank", type=int, default=32)
+    p_g2.add_argument("--lora-alpha", type=float, default=64.0)
+    p_g2.add_argument("--min-cosine", type=float, default=0.995)
+    p_g2.add_argument("--allow-synthetic-engram", action="store_true")
+    p_g2.add_argument("--timeout-s", type=int, default=600)
+    p_g2.set_defaults(func=_cmd_gate2)
+
+    p_g3 = sub.add_parser("gate3", help="Run Gate 3: 256K-context forward+backward+AdamW memory stress")
+    p_g3.add_argument("--model-dir", type=Path, required=True)
+    p_g3.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    p_g3.add_argument("--backend", choices=["torch_ref", "sm121"], default="sm121")
+    p_g3.add_argument("--seq-len", type=int, default=243_042)
+    p_g3.add_argument("--checkpoint-segment-layers", type=int, default=4)
+    p_g3.add_argument("--lora-rank", type=int, default=32)
+    p_g3.add_argument("--lora-alpha", type=float, default=64.0)
+    p_g3.add_argument("--max-mem-gib", type=float, default=110.0)
+    p_g3.add_argument("--allow-synthetic-engram", action="store_true")
+    p_g3.add_argument("--timeout-s", type=int, default=1800)
+    p_g3.set_defaults(func=_cmd_gate3)
+
+    p_tr = sub.add_parser("train", help="Run distributed LoRA SFT training and export flat PEFT adapter")
+    p_tr.add_argument("--model-dir", type=Path, required=True)
+    p_tr.add_argument("--output-dir", type=Path, required=True)
+    p_tr.add_argument("--data-dir", type=Path, default=None, help="Tinker dataset dir containing <name>.{train,val}.jsonl + report")
+    p_tr.add_argument("--name", default=None, help="Dataset name prefix matching prepare_candidate.py")
+    p_tr.add_argument("--train-tokens-jsonl", type=Path, default=None, help="Pre-tokenized train JSONL (ids + loss_weights)")
+    p_tr.add_argument("--val-tokens-jsonl", type=Path, default=None, help="Optional pre-tokenized val JSONL")
+    p_tr.add_argument("--resume-from", type=Path, default=None, help="Checkpoint dir to resume from")
+    p_tr.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    p_tr.add_argument("--backend", choices=["torch_ref", "sm121"], default="sm121")
+    p_tr.add_argument("--max-seq-len", type=int, default=262_144)
+    p_tr.add_argument("--lora-rank", type=int, default=32)
+    p_tr.add_argument("--lora-alpha", type=float, default=64.0)
+    p_tr.add_argument("--no-train-attn", action="store_true")
+    p_tr.add_argument("--no-train-unembed", action="store_true")
+    p_tr.add_argument("--batch-size", type=int, default=4)
+    p_tr.add_argument("--epochs", type=int, default=2)
+    p_tr.add_argument("--lr", type=float, default=1e-4)
+    p_tr.add_argument("--lr-schedule", choices=["linear", "cosine", "constant"], default="linear")
+    p_tr.add_argument(
+        "--loss-weighting",
+        choices=["example", "token"],
+        default="example",
+        help="Per-example equal weighting (matches Tinker cyber-v3-ds) or raw token-weighted NLL",
+    )
+    p_tr.add_argument("--warmup-steps", type=int, default=0)
+    p_tr.add_argument("--max-grad-norm", type=float, default=1.0)
+    p_tr.add_argument("--eval-every", type=int, default=20)
+    p_tr.add_argument("--save-every", type=int, default=20)
+    p_tr.add_argument("--max-steps", type=int, default=None)
+    p_tr.add_argument("--checkpoint-segment-layers", type=int, default=4)
+    p_tr.add_argument("--moe-chunk-tokens", type=int, default=8_192)
+    p_tr.add_argument("--ce-chunk-tokens", type=int, default=4_096)
+    p_tr.add_argument("--seed", type=int, default=0)
+    p_tr.add_argument("--available-gib", type=float, default=112.0)
+    p_tr.add_argument("--allow-synthetic-engram", action="store_true")
+    p_tr.add_argument("--wandb-project", default=None)
+    p_tr.add_argument("--wandb-run-name", default=None)
+    p_tr.add_argument("--timeout-s", type=int, default=1800)
+    p_tr.set_defaults(func=_cmd_train)
+
+    p_mg = sub.add_parser("merge", help="Merge a flat PEFT adapter onto a 1017 checkpoint with MXFP8 requantization")
+    p_mg.add_argument("--base-dir", type=Path, required=True)
+    p_mg.add_argument("--adapter-dir", type=Path, required=True)
+    p_mg.add_argument("--output-dir", type=Path, required=True)
+    p_mg.add_argument("--only-shard", default=None)
+    p_mg.set_defaults(func=_cmd_merge)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

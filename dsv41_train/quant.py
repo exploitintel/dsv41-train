@@ -1,0 +1,560 @@
+"""MXFP8/MXFP4 dequantization, differentiable linear+LoRA, RMSNorm, and SwiGLU with SM121 hooks."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+import math
+from typing import Any
+import weakref
+
+
+_PACKED_SCALE_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
+def clear_packed_scale_cache() -> None:
+    """Clear cached packed UE8M0 scale words (useful in tests or weight reloads)."""
+    _PACKED_SCALE_CACHE.clear()
+
+
+def _get_or_pack_scale_words(scale_u8: Any, pack_fn: Any) -> Any:
+    """Cache packed UE8M0 scale words for frozen leaf scales without retaining storage aliases."""
+    if getattr(scale_u8, "requires_grad", False):
+        return pack_fn(scale_u8.contiguous())
+    key = (
+        str(scale_u8.device),
+        int(scale_u8.data_ptr()),
+        tuple(scale_u8.shape),
+        tuple(scale_u8.stride()),
+        int(getattr(scale_u8, "_version", 0)),
+    )
+    cached = _PACKED_SCALE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    packed = pack_fn(scale_u8.contiguous())
+    # If pack_fn returns an alias of scale_u8's storage, caching it would pin the storage alive
+    # and prevent weakref.finalize eviction; bypass cache for aliasing packers.
+    try:
+        src_storage = scale_u8.untyped_storage()
+        if hasattr(packed, "untyped_storage") and int(packed.untyped_storage().data_ptr()) == int(src_storage.data_ptr()):
+            return packed
+        weakref.finalize(src_storage, _PACKED_SCALE_CACHE.pop, key, None)
+        _PACKED_SCALE_CACHE[key] = packed
+    except (AttributeError, TypeError, RuntimeError):
+        return packed
+    return packed
+
+
+def mm_f32(a: Any, b: Any) -> Any:
+    """2D GEMM returning FP32 directly from BF16 Tensor Core accumulators on CUDA."""
+    import torch
+
+    if a.shape[0] == 0 or b.shape[1] == 0:
+        return a.new_zeros((a.shape[0], b.shape[1]), dtype=torch.float32)
+    if a.is_cuda and a.dtype != torch.float32:
+        try:
+            return torch.mm(a, b, out_dtype=torch.float32)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.mm(a, b).float()
+
+
+def bmm_f32(a: Any, b: Any) -> Any:
+    """3D batched GEMM returning FP32 directly from BF16 Tensor Core accumulators on CUDA."""
+    import torch
+
+    if a.shape[0] == 0 or a.shape[1] == 0 or b.shape[2] == 0:
+        return a.new_zeros((a.shape[0], a.shape[1], b.shape[2]), dtype=torch.float32)
+    if a.is_cuda and a.dtype != torch.float32:
+        try:
+            return torch.bmm(a, b, out_dtype=torch.float32)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.bmm(a, b).float()
+
+# E2M1 MXFP4 lookup table for 4-bit nibble codes 0..15 (sign bit = bit 3, exp = bits 2..1, mant = bit 0).
+_FP4_E2M1_LUT = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+
+
+def ue8m0_to_float32(scale_u8: Any) -> Any:
+    """Decode raw UE8M0 uint8 exponents (2^(e - 127), 0xFF -> NaN) into float32."""
+    import torch
+
+    e = scale_u8.to(torch.int32)
+    # Place exponent bits directly into IEEE-754 float32 bits [30:23]; 0x00 -> 2^-127 (subnormal 0x00400000).
+    bits = torch.where(e == 0, torch.full_like(e, 0x00400000), (e << 23))
+    bits = torch.where(e == 255, torch.full_like(e, 0x7FC00000), bits)
+    return bits.view(torch.float32)
+
+
+def dequant_mxfp8_block32(weight_fp8: Any, scale_u8: Any) -> Any:
+    """Dequantize [N, K] F8_E4M3 weight with fixed 32x32 UE8M0 block scales [ceil(N/32), ceil(K/32)]."""
+    import torch
+
+    if weight_fp8.ndim != 2 or scale_u8.ndim != 2:
+        raise ValueError(
+            f"expected 2D MXFP8 weight and scale, got {tuple(weight_fp8.shape)} and {tuple(scale_u8.shape)}"
+        )
+    rows, cols = weight_fp8.shape
+    sr, sc = scale_u8.shape
+    exp_sr = math.ceil(rows / 32)
+    exp_sc = math.ceil(cols / 32)
+    if (sr, sc) != (exp_sr, exp_sc):
+        raise ValueError(
+            f"MXFP8 weight shape {tuple(weight_fp8.shape)} expects 32x32 block scale "
+            f"{(exp_sr, exp_sc)}, got {tuple(scale_u8.shape)}"
+        )
+    scale_f32 = ue8m0_to_float32(scale_u8)
+    if rows % 32 == 0 and cols % 32 == 0:
+        w_view = weight_fp8.to(torch.float32).reshape(sr, 32, sc, 32)
+        return (w_view * scale_f32[:, None, :, None]).reshape(rows, cols)
+    expanded = scale_f32.repeat_interleave(32, dim=0)[:rows].repeat_interleave(32, dim=1)[:, :cols]
+    return weight_fp8.to(torch.float32) * expanded
+
+
+_FP4_LUT_CACHE: dict[str, Any] = {}
+
+
+def _get_fp4_lut(device: Any) -> Any:
+    """Return cached 16-entry FP32 E2M1 LUT on `device` (avoiding per-expert H2D copies)."""
+    import torch
+
+    key = str(device)
+    lut = _FP4_LUT_CACHE.get(key)
+    if lut is None:
+        lut = torch.tensor(_FP4_E2M1_LUT, dtype=torch.float32, device=device)
+        _FP4_LUT_CACHE[key] = lut
+    return lut
+
+
+def dequant_mxfp4_packed(weight_i8: Any, scale_u8: Any) -> Any:
+    """Dequantize [N, K/2] packed E2M1 (low nibble first) with [N, K/32] UE8M0 scales to float32."""
+    import torch
+
+    u8 = weight_i8.view(torch.uint8)
+    rows, half_k = u8.shape
+    k = half_k * 2
+    if scale_u8.shape != (rows, k // 32):
+        raise ValueError(
+            f"MXFP4 weight shape {weight_i8.shape} (K={k}) expects scale {(rows, k // 32)}, got {scale_u8.shape}"
+        )
+    lut = _get_fp4_lut(u8.device)
+    lo = lut[(u8 & 0x0F).to(torch.int64)]
+    hi = lut[((u8 >> 4) & 0x0F).to(torch.int64)]
+    unpacked = torch.stack((lo, hi), dim=-1).reshape(rows, k // 32, 32)
+    scales = ue8m0_to_float32(scale_u8)
+    return (unpacked * scales.unsqueeze(-1)).reshape(rows, k)
+
+
+def _try_triton_dequant_mxfp4_bf16(weight_i8: Any, scale_u8: Any) -> Any | None:
+    """Fused Triton MXFP4->BF16 dequantization (bit-exact lossless: E2M1xUE8M0 fits BF16 exactly)."""
+    if not (weight_i8.is_cuda and scale_u8.is_cuda and weight_i8.device == scale_u8.device):
+        return None
+    try:
+        import torch
+        import triton
+        import triton.language as tl
+    except ImportError:
+        return None
+
+    u8 = weight_i8.view(torch.uint8).contiguous()
+    s_u8 = scale_u8.view(torch.uint8).contiguous()
+    rows, half_k = u8.shape
+    k = half_k * 2
+    total = rows * k
+    if total == 0 or k % 32 != 0:
+        return None
+    if s_u8.shape != (rows, k // 32):
+        raise ValueError(
+            f"MXFP4 weight shape {weight_i8.shape} (K={k}) expects scale {(rows, k // 32)}, got {scale_u8.shape}"
+        )
+
+    kernel = getattr(_try_triton_dequant_mxfp4_bf16, "_kernel", None)
+    if kernel is None:
+
+        @triton.jit
+        def _dequant_mxfp4_bf16_kernel(w_ptr, s_ptr, out_ptr, total_elems, BLOCK: tl.constexpr):
+            pid = tl.program_id(0).to(tl.int64)
+            offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+            mask = offs < total_elems
+            packed = tl.load(w_ptr + (offs // 2), mask=mask, other=0).to(tl.int32)
+            nib = tl.where((offs & 1) == 1, (packed >> 4) & 0xF, packed & 0xF)
+            sign = tl.where((nib & 8) != 0, -1.0, 1.0)
+            mag = nib & 7
+            val = tl.where(
+                mag == 0, 0.0,
+                tl.where(
+                    mag == 1, 0.5,
+                    tl.where(
+                        mag == 2, 1.0,
+                        tl.where(
+                            mag == 3, 1.5,
+                            tl.where(
+                                mag == 4, 2.0,
+                                tl.where(
+                                    mag == 5, 3.0,
+                                    tl.where(mag == 6, 4.0, 6.0),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ) * sign
+            exp_u8 = tl.load(s_ptr + (offs // 32), mask=mask, other=127).to(tl.int32)
+            bits = tl.where(exp_u8 == 0, 0x00400000, exp_u8 << 23)
+            bits = tl.where(exp_u8 == 255, 0x7FC00000, bits)
+            scale = bits.to(tl.float32, bitcast=True)
+            tl.store(out_ptr + offs, (val * scale).to(tl.bfloat16), mask=mask)
+
+        _try_triton_dequant_mxfp4_bf16._kernel = _dequant_mxfp4_bf16_kernel
+        kernel = _dequant_mxfp4_bf16_kernel
+
+    out = torch.empty((rows, k), dtype=torch.bfloat16, device=u8.device)
+    block = 1024
+    grid = (triton.cdiv(total, block),)
+    kernel[grid](u8, s_u8, out, total, BLOCK=block)
+    return out
+
+
+def dequant_mxfp4_packed_bf16(weight_i8: Any, scale_u8: Any) -> Any:
+    """Dequantize packed MXFP4 weight to BF16 (lossless; fused Triton kernel on CUDA)."""
+    import torch
+
+    out = _try_triton_dequant_mxfp4_bf16(weight_i8, scale_u8)
+    if out is not None:
+        return out
+    return dequant_mxfp4_packed(weight_i8, scale_u8).to(torch.bfloat16)
+
+
+@lru_cache(maxsize=1)
+def _get_rmsnorm_fn():
+    import torch
+
+    class _RMSNormFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, weight, eps: float, backend: str):
+            hidden = x.shape[-1]
+            use_tk = (
+                backend == "sm121"
+                and x.is_cuda
+                and x.dtype == torch.bfloat16
+                and hidden % 32 == 0
+                and hidden <= 8192
+            )
+            rstd_saved = None
+            if use_tk:
+                import tile_kernels
+
+                shape = x.shape
+                x2d = x.detach().reshape(-1, hidden).contiguous()
+                w_c = weight.detach().to(x2d.dtype).contiguous()
+                out = torch.empty_like(x2d)
+                ret = tile_kernels.quant.norm_forward(x2d, w_c, eps, out=out)
+                if isinstance(ret, tuple) and len(ret) >= 2:
+                    rstd_saved = ret[1]
+                out = out.view(shape)
+            else:
+                xf = x.detach().float()
+                rstd = torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
+                out = (xf * rstd * weight.detach().float()).to(x.dtype)
+
+            ctx.save_for_backward(x, weight, rstd_saved)
+            ctx.eps = eps
+            ctx.use_tk = use_tk
+            return out
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            x, weight, rstd_saved = ctx.saved_tensors
+            if not ctx.needs_input_grad[0]:
+                return None, None, None, None
+
+            hidden = x.shape[-1]
+            if ctx.use_tk and rstd_saved is not None and x.is_cuda:
+                import tile_kernels
+
+                if hasattr(tile_kernels.quant, "norm_backward"):
+                    shape = x.shape
+                    x2d = x.detach().reshape(-1, hidden).contiguous()
+                    g2d = grad_out.detach().to(x2d.dtype).reshape(-1, hidden).contiguous()
+                    w_c = weight.detach().to(x2d.dtype).contiguous()
+                    dx, _ = tile_kernels.quant.norm_backward(g2d, x2d, w_c, rstd_saved)
+                    return dx.view(shape), None, None, None
+
+            xf = x.detach().float()
+            wf = weight.detach().float()
+            rstd = torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + ctx.eps)
+            gw = grad_out.detach().float() * wf
+            dot = (gw * xf).mean(dim=-1, keepdim=True)
+            dx = rstd * (gw - xf * (rstd * rstd) * dot)
+            return dx.to(x.dtype), None, None, None
+
+    return _RMSNormFn
+
+
+def rmsnorm(x: Any, weight: Any, eps: float, *, backend: str = "torch_ref") -> Any:
+    """Differentiable DeepSeek-V4.1 RMSNorm (frozen weight, exact FP32 backward / SM121 hook)."""
+    return _get_rmsnorm_fn().apply(x, weight, float(eps), backend)
+
+
+def swiglu_clamped_backward_tensors(
+    gate: Any,
+    up: Any,
+    grad_out: Any,
+    *,
+    clamp_value: float | None = 10.0,
+    row_weights: Any | None = None,
+) -> tuple[Any, Any, Any | None]:
+    """Analytical backward of clamped SwiGLU matching `TileKernels.swiglu_backward`.
+
+    Returns `(dgate, dup, drow_weights_or_none)` in FP32.
+    """
+    import torch
+
+    g_raw = gate.detach().float()
+    u_raw = up.detach().float()
+    dy = grad_out.detach().float()
+
+    if clamp_value is not None:
+        g_clamped_mask = g_raw > clamp_value
+        u_clamped_mask = (u_raw > clamp_value) | (u_raw < -clamp_value)
+        g = torch.clamp(g_raw, max=clamp_value)
+        u = torch.clamp(u_raw, min=-clamp_value, max=clamp_value)
+    else:
+        g_clamped_mask = None
+        u_clamped_mask = None
+        g = g_raw
+        u = u_raw
+
+    sig = torch.sigmoid(g)
+    silu_g = g * sig
+    act_unweighted = silu_g * u
+
+    if row_weights is not None:
+        w = row_weights.detach().float()
+        dw = (dy * act_unweighted).sum(dim=-1)
+        dy_w = dy * w.unsqueeze(-1)
+    else:
+        dw = None
+        dy_w = dy
+
+    dg = dy_w * u * sig * (1.0 + g * (1.0 - sig))
+    du = dy_w * silu_g
+    if g_clamped_mask is not None:
+        dg = dg.masked_fill(g_clamped_mask, 0.0)
+        du = du.masked_fill(u_clamped_mask, 0.0)
+    return dg, du, dw
+
+
+@lru_cache(maxsize=1)
+def _get_swiglu_clamped_fn():
+    import torch
+    import torch.nn.functional as F
+
+    class _SwiGLUClampedFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, gate, up, row_weights, clamp_value):
+            g = gate.detach().float()
+            u = up.detach().float()
+            if clamp_value is not None:
+                g = torch.clamp(g, max=clamp_value)
+                u = torch.clamp(u, min=-clamp_value, max=clamp_value)
+            out = F.silu(g) * u
+            if row_weights is not None:
+                out = out * row_weights.detach().float().unsqueeze(-1)
+            ctx.save_for_backward(gate, up, row_weights)
+            ctx.clamp_value = clamp_value
+            return out.to(gate.dtype)
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            gate, up, row_weights = ctx.saved_tensors
+            dg, du, dw = swiglu_clamped_backward_tensors(
+                gate, up, grad_out, clamp_value=ctx.clamp_value, row_weights=row_weights
+            )
+            return (
+                dg.to(gate.dtype) if ctx.needs_input_grad[0] else None,
+                du.to(up.dtype) if ctx.needs_input_grad[1] else None,
+                dw.to(row_weights.dtype) if (row_weights is not None and ctx.needs_input_grad[2]) else None,
+                None,
+            )
+
+    return _SwiGLUClampedFn
+
+
+def swiglu_clamped(
+    gate: Any,
+    up: Any,
+    *,
+    clamp_value: float | None = 10.0,
+    row_weights: Any | None = None,
+) -> Any:
+    """Differentiable clamped SwiGLU matching TileKernels.swiglu_forward/backward."""
+    return _get_swiglu_clamped_fn().apply(gate, up, row_weights, clamp_value)
+
+
+def _sm121_mxfp8_linear(x: Any, weight_fp8: Any, scale_u8: Any) -> Any:
+    """Invoke spark-ds41f's SM121 TileLang block-32 MXFP8 GEMM when available."""
+    import tile_kernels
+    import torch
+    import torch.nn.functional as F
+    from vllm.models.deepseek_v4_1.tilelang.gemm import (
+        DECODE_ROWS,
+        SF_BLOCK,
+        default_config,
+        mxfp8_gemm,
+        pack_scale_words,
+        scale_words,
+    )
+
+    orig_shape = x.shape
+    x2d = x.reshape(-1, orig_shape[-1]).to(torch.bfloat16).contiguous()
+    rows, k = x2d.shape
+    n = weight_fp8.shape[0]
+    if rows == 0:
+        return x.new_empty((*orig_shape[:-1], n), dtype=torch.bfloat16)
+
+    if k % 128 != 0 or n % 32 != 0 or scale_u8.shape != (n // 32, k // 32):
+        w_f32 = dequant_mxfp8_block32(weight_fp8, scale_u8)
+        out = F.linear(x2d.float(), w_f32).to(torch.bfloat16)
+        del w_f32
+        return out.view(*orig_shape[:-1], n)
+
+    # Decode rows fill one whole tile in TileLang MXFP8 GEMM (matching tilelang/linear.py).
+    tile_rows = DECODE_ROWS if rows <= DECODE_ROWS else rows
+    x_q = torch.empty((tile_rows, k), dtype=torch.float8_e4m3fn, device=x.device)
+    x_sf = torch.empty((tile_rows, 4 * scale_words(k)), dtype=torch.uint8, device=x.device)
+    if tile_rows > rows:
+        x_q[rows:].zero_()
+        x_sf[rows:].zero_()
+    tile_kernels.quant.per_token_cast(
+        x2d,
+        "e4m3",
+        SF_BLOCK,
+        round_sf=True,
+        use_packed_ue8m0=True,
+        out=(x_q[:rows], x_sf[:rows]),
+    )
+
+    # TileLang mxfp8_gemm expects SFB as the unbroadcast [N // 32, ceil(K / 128)] uint32 grid
+    # (row r reads SFB[r // 32]; see tilelang/scale_pack.py and tilelang/gemm.py).
+    w_sf_words = _get_or_pack_scale_words(scale_u8, pack_scale_words)
+
+    cfg = default_config(rows, k)
+    kernel = mxfp8_gemm(n, k, **cfg, padded_rows=(rows <= DECODE_ROWS))
+    out = torch.empty((rows, n), dtype=torch.bfloat16, device=x.device)
+    # Kernel signature: main(A, B, SFA, SFB, C).
+    kernel(x_q, weight_fp8.contiguous(), x_sf.view(torch.uint32), w_sf_words, out)
+    return out.view(*orig_shape[:-1], n)
+
+
+@lru_cache(maxsize=1)
+def _get_linear_quant_fn():
+    import torch
+    import torch.nn.functional as F
+
+    class _LinearQuantOrBF16Fn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, lora_a, lora_b, weight, scale, lora_scaling: float, backend: str):
+            xd = x.detach()
+            if scale is None:
+                out = F.linear(xd.to(weight.dtype), weight.detach())
+            elif backend == "sm121" and xd.is_cuda:
+                out = _sm121_mxfp8_linear(xd, weight.detach(), scale.detach())
+            else:
+                w_f32 = dequant_mxfp8_block32(weight.detach(), scale.detach())
+                out = F.linear(xd.float(), w_f32).to(torch.bfloat16)
+                del w_f32
+
+            has_lora = lora_a is not None and lora_b is not None and lora_scaling != 0.0
+            if has_lora:
+                h = F.linear(xd.to(lora_a.dtype), lora_a.detach())
+                delta = F.linear(h, lora_b.detach()) * lora_scaling
+                out = (out.float() + delta.float()).to(out.dtype)
+
+            # Never save dequantized w_f32! Save x only if LoRA grads are needed.
+            save_x = x if has_lora else None
+            ctx.save_for_backward(save_x, lora_a, lora_b, weight, scale)
+            ctx.lora_scaling = lora_scaling
+            ctx.backend = backend
+            ctx.x_dtype = x.dtype
+            return out
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            save_x, lora_a, lora_b, weight, scale = ctx.saved_tensors
+            g_det = grad_out.detach()
+            has_lora = lora_a is not None and lora_b is not None and ctx.lora_scaling != 0.0
+
+            need_x = ctx.needs_input_grad[0]
+            need_a = has_lora and ctx.needs_input_grad[1]
+            need_b = has_lora and ctx.needs_input_grad[2]
+
+            grad_x = None
+            grad_a = None
+            grad_b = None
+
+            if need_x:
+                if scale is None:
+                    dx_base = F.linear(g_det.float(), weight.detach().float().t())
+                elif ctx.backend == "sm121" and g_det.is_cuda:
+                    # Keep upstream gradients dY in BF16 and accumulate directly to FP32 via cuBLAS
+                    # BF16-in/FP32-out GEMM (avoiding both 3-bit E4M3 and 7-bit BF16 output rounding).
+                    w_bf16 = dequant_mxfp8_block32(weight.detach(), scale.detach()).to(torch.bfloat16)
+                    g_bf16_2d = g_det.to(torch.bfloat16).reshape(-1, g_det.shape[-1])
+                    dx_base = mm_f32(g_bf16_2d, w_bf16).view(*g_det.shape[:-1], w_bf16.shape[1])
+                    del w_bf16, g_bf16_2d
+                else:
+                    w_f32 = dequant_mxfp8_block32(weight.detach(), scale.detach())
+                    dx_base = g_det.float() @ w_f32
+                    del w_f32
+            else:
+                dx_base = None
+
+            if has_lora and (need_x or need_a or need_b):
+                assert save_x is not None
+                x_2d = save_x.detach().reshape(-1, save_x.shape[-1]).float()
+                g_2d = g_det.reshape(-1, g_det.shape[-1]).float()
+                la_f32 = lora_a.detach().float()
+                lb_f32 = lora_b.detach().float()
+                scale_val = ctx.lora_scaling
+
+                if need_b:
+                    mid_2d = F.linear(x_2d, la_f32)  # [T, r]
+                    grad_b = ((g_2d.t() @ mid_2d) * scale_val).to(lora_b.dtype)
+
+                if need_a or need_x:
+                    dmid_2d = (g_2d @ lb_f32) * scale_val  # [T, r]
+                    if need_a:
+                        grad_a = (dmid_2d.t() @ x_2d).to(lora_a.dtype)
+                    if need_x:
+                        assert dx_base is not None
+                        dx_lora = (dmid_2d @ la_f32).view_as(save_x)
+                        dx_base.add_(dx_lora)
+                        del dx_lora
+
+            if need_x:
+                assert dx_base is not None
+                grad_x = dx_base.to(ctx.x_dtype)
+
+            return grad_x, grad_a, grad_b, None, None, None, None
+
+    return _LinearQuantOrBF16Fn
+
+
+def linear_quant_or_bf16(
+    x: Any,
+    weight: Any,
+    scale: Any | None = None,
+    *,
+    lora_a: Any | None = None,
+    lora_b: Any | None = None,
+    lora_scaling: float = 0.0,
+    backend: str = "torch_ref",
+) -> Any:
+    """Differentiable linear projection (frozen BF16/MXFP8 base + optional trainable LoRA)."""
+    return _get_linear_quant_fn().apply(
+        x, lora_a, lora_b, weight, scale, float(lora_scaling), backend
+    )

@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+.env
+cluster.env
+nodes.json
+runs/
+data/
+checkpoints/
+*.safetensors
+*.jsonl
+*.bundle
+*.pt
+.DS_Store
+cyber-v3-ds-transfer/
