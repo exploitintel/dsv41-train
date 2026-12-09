@@ -1,6 +1,6 @@
 # Rules for agents in dsv41-train
 
-Read `README.md`, `docs/architecture-spec.md`, and `docs/audit-spark-ds41f.md` before changing code.
+Read `README.md`, `docs/architecture-spec.md`, `docs/handoff.md`, and `docs/audit-spark-ds41f.md` before changing code.
 
 ## Cluster safety
 

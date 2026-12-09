@@ -138,9 +138,15 @@ peak CUDA via `torch.cuda.max_memory_reserved()` and host headroom via `/proc/me
 
 ## 5. Verification gates (status)
 
-1. **Gate 0 - Fabric & loader (VERIFIED PASS):** 8-Spark NCCL RoCE v2 `all_reduce` 22.8-23.1 GB/s,
-   `all_to_all` 16.9-21.1 GB/s; 96,085 tensors sharded at `65.314 GiB/rank`, `49.4-50.0 GiB` free,
-   `cgroup_swap_bytes = 0`.
+1. **Gate 0 - Fabric & loader (VERIFIED PASS):**
+   - On `spark-ds41f:1120`: 8-Spark NCCL 2.30.7 RoCE v2 `all_reduce` `22.8-23.1 GB/s`,
+     `all_to_all` `16.9-21.1 GB/s`; 96,085 tensors sharded at `65.314 GiB/rank`, `49.4-50.0 GiB`
+     free, `cgroup_swap_bytes = 0`.
+   - On `spark-ds41f:1209` (`--skip-load`): 8-Spark NCCL `2.32.3+cuda13.5` `all_reduce`
+     `21.95 GB/s`, `all_to_all` `16.5-20.4 GB/s` (Python `3.14.10`, PyTorch `2.16`, TileLang
+     `0.1.16`, Triton `3.9.0`). Note: `1209` moved `vllm.models.deepseek_v4_1.tilelang.{engram_hash,gemm}`
+     into `spark_ds41.tilelang.{engram_hash,gemm}`; add a dual-path import shim before running
+     Gates 1-3 directly inside `spark-ds41f:1209`.
 2. **Gate 1 - Forward parity (VERIFIED PASS):** 40-layer SM121 forward on real 1017-tokenized
    sequences with `zero_lora_max_diff = 0.0` bit-exact across 8/8 ranks; Step-0 validation across
    all 31 `cyber-v3-ds` rows matched Tinker `test/nll` (`0.6940` vs `0.6954`, `-0.0014` nats).
@@ -150,6 +156,20 @@ peak CUDA via `torch.cuda.max_memory_reserved()` and host headroom via `/proc/me
    `sm121`: `peak_cuda_reserved = 101.14 - 103.15 GiB`, `cgroup_swap_bytes = 0`,
    `pswpout_delta = 0`; confirmed in live training Step 4 (`240,369`-token row, `104.01 GiB` peak
    CUDA, `pswpout = 0`, `cgroup_swap = 0`).
-5. **Gate 4 - End-to-end reproduction (IN PROGRESS):** Full 2-epoch / 140-step long-context SFT
-   run across 8 Sparks, followed by MXFP8/BF16 merge via `python -m dsv41_train.cli merge` and
-   serving smoke test on `spark-ds41f:1120`.
+5. **Gate 4 - End-to-end reproduction (VERIFIED PASS):** Full 2-epoch / 140-step long-context SFT
+   run (`556/556` rows, `34,366,778` total tokens / `10,194,498` loss tokens, `33.97h` wall clock,
+   `337.4 tok/s` avg, `0` non-finite/skipped steps, peak CUDA `106.70 GiB` max / `106.65 GiB`
+   median):
+   - Beat the hosted Tinker reference at every matched validation checkpoint: Step 0 `0.6940` vs
+     `0.6954`, Step 20 `0.6182` vs `0.6291`, Step 60 `0.5912` vs `0.5993`, Step 100 `0.5840` vs
+     `0.5912`, Step 120 `0.5809` vs `0.5880`, best val **`0.579532`** at Step 130, final
+     **`0.580877`** at Step 140.
+   - All 242 FP32 adapter tensors (`146,996,587` bytes) verified finite and non-zero (`0` NaNs,
+     `0` Infs, `0/121` zero `lora_B`).
+   - Merged cleanly onto unmodified `DeepSeek-V4.1-Flash-1017` via `python -m dsv41_train.cli merge`
+     (`9m 25s`, `41` patched shards / `121` tensors, `scaling = 2.0`, `rel_delta 0.00230..0.00709`),
+     then synced across serving nodes with the `7` untouched Engram/MTP shards hardlinked from
+     base `1017`.
+   - Served live on `spark-ds41f:1209` (`tp4-switched`, `1M` context, `16.5 GiB` KV/rank): verified
+     direct chat, thinking mode (`87.4 tok/s`, clean `reasoning` + `content`), and `weightless`
+     (`GLP-27-L11-37-a3.5`, `106.5 tok/s`).
