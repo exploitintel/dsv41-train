@@ -34,9 +34,24 @@ tokens per example).
     (eliminating 30 redundant Attention forwards and 2 Engram `reduce_scatter`s
     per microbatch), estimated peak `95.16 GiB/rank` under the `112 GiB` container
     cap (`--memory=112g --memory-swap=112g`).
-- **Runtime image:** Runs inside `spark-ds41f:1120` (CUDA 13.5, PyTorch 2.16,
-  SM121 NCCL 2.30.7, SM121 TileLang 0.1.15, `deepseek-ai/TileKernels` v2.0.0,
-  native `vllm.models.deepseek_v4_1.tilelang.engram_hash`).
+- **Runtime images:**
+  - **Training (`spark-ds41f:1120`, verified Gates 0-4):** CUDA 13.5, PyTorch 2.16,
+    SM121 NCCL 2.30.7, SM121 TileLang 0.1.15, `deepseek-ai/TileKernels` v2.0.0,
+    native `vllm.models.deepseek_v4_1.tilelang.{engram_hash,gemm}`.
+  - **Serving (`spark-ds41f:1209`, verified live):** Canonical vLLM `main` +
+    `packages/spark_ds41`, Python 3.14.10, PyTorch 2.16, CUDA 13.5.37, TileLang
+    0.1.16, Triton 3.9.0, NCCL 2.32.3+cuda13.5. Merged adapters from `dsv41-train`
+    serve directly on `spark-ds41f:1209` with zero retraining. Training inside
+    `1209` passed 8-rank Gate 0 (`21.95 GB/s` AllReduce), and requires adding
+    dual-path fallback imports from `vllm.models.deepseek_v4_1.tilelang.{engram_hash,gemm}`
+    to `spark_ds41.tilelang.{engram_hash,gemm}` before running Gates 1-3 on `1209`.
+- **Verified Gate 4 reproduction:** Full 2-epoch / 140-step (`34.37M` tokens,
+  `33.97h`, `337.4 tok/s`, peak CUDA `106.70 GiB`, `0` non-finite/skipped steps)
+  8-Spark SFT run beat the hosted Tinker reference at every matched validation
+  checkpoint (`0.6940 -> 0.5795` best at step 130, `0.5809` final vs Tinker
+  `0.5880` at step 120), merged cleanly via `dsv41_train.cli merge` (`41` patched
+  shards, `121` tensors, `rel_delta 0.0023-0.0071`), and passed live `tp4-switched`
+  serving verification on `spark-ds41f:1209`.
 
 ## Offline commands (no GPUs required)
 
@@ -166,6 +181,8 @@ PYTHONPATH=$HOME/dsv41-train python3 -m dsv41_train.monitor \
 
 ## Docs
 
+- `docs/handoff.md`: Current verified state, next workstreams, `spark-ds41f:1209`
+  migration notes, and operational recipes for picking up the project.
 - `docs/architecture-spec.md`: End-to-end distributed layout, memory plan,
   checkpoint/telemetry contracts, and Gates 0-4 verification spec.
 - `docs/audit-spark-ds41f.md`: Verified audit of `spark-ds41f`, `TileKernels`
