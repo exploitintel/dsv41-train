@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DeepSeekV41Config
+from ..engram_disk import DiskRows, lookup_disk_engram_rows
 from ..quant import linear_quant_or_bf16, ue8m0_to_float32
 
 IMAGE_TOKEN_ID = 129264
@@ -205,6 +206,16 @@ def lookup_sharded_engram_rows_sp(
     import torch
     import torch.distributed as dist
 
+    if isinstance(embed_weight_fp8, DiskRows):
+        return lookup_disk_engram_rows(
+            hash_ids_full,
+            embed_weight_fp8,
+            embed_scale_u8,
+            t_local=t_local,
+            rank=rank,
+            chunk_local=chunk_local,
+        )
+
     full_len, num_slots = hash_ids_full.shape
     dim = embed_weight_fp8.shape[1]
     device = embed_weight_fp8.device
@@ -271,6 +282,15 @@ def lookup_sharded_engram_rows(
     """Gather `[T, 24]` identical hash IDs (non-SP / replicated sequence) across table-sharded ranks."""
     import torch
     import torch.distributed as dist
+
+    if isinstance(embed_weight_fp8, DiskRows):
+        return lookup_disk_engram_rows(
+            hash_ids,
+            embed_weight_fp8,
+            embed_scale_u8,
+            t_local=int(hash_ids.shape[0]),
+            rank=0,
+        )
 
     t, num_slots = hash_ids.shape
     dim = embed_weight_fp8.shape[1]

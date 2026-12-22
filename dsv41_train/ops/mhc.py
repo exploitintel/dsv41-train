@@ -222,24 +222,59 @@ def _get_mhc_collapse_fn():
     class _MHCCollapseFn(torch.autograd.Function):
         @staticmethod
         def forward(ctx, residual, pre_mix):
-            out = (residual.detach().float() * pre_mix.detach().float().unsqueeze(-1)).sum(dim=-2)
+            t_len = residual.shape[0]
+            chunk = 4_096
+            if t_len <= chunk:
+                out = (
+                    residual.detach().float() * pre_mix.detach().float().unsqueeze(-1)
+                ).sum(dim=-2).to(residual.dtype)
+            else:
+                out = torch.empty(
+                    (t_len, residual.shape[-1]), dtype=residual.dtype, device=residual.device
+                )
+                for s in range(0, t_len, chunk):
+                    e = min(t_len, s + chunk)
+                    out[s:e] = (
+                        residual[s:e].detach().float()
+                        * pre_mix[s:e].detach().float().unsqueeze(-1)
+                    ).sum(dim=-2).to(residual.dtype)
             ctx.save_for_backward(residual, pre_mix)
-            return out.to(residual.dtype)
+            return out
 
         @staticmethod
         def backward(ctx, grad_out):
             residual, pre_mix = ctx.saved_tensors
-            g = grad_out.detach().float()
-            dres = (
-                (g.unsqueeze(-2) * pre_mix.detach().float().unsqueeze(-1)).to(residual.dtype)
-                if ctx.needs_input_grad[0]
-                else None
-            )
-            dpre = (
-                (g.unsqueeze(-2) * residual.detach().float()).sum(dim=-1).to(pre_mix.dtype)
-                if ctx.needs_input_grad[1]
-                else None
-            )
+            t_len = residual.shape[0]
+            chunk = 4_096
+            need_res = ctx.needs_input_grad[0]
+            need_pre = ctx.needs_input_grad[1]
+            if t_len <= chunk:
+                g = grad_out.detach().float()
+                dres = (
+                    (g.unsqueeze(-2) * pre_mix.detach().float().unsqueeze(-1)).to(residual.dtype)
+                    if need_res
+                    else None
+                )
+                dpre = (
+                    (g.unsqueeze(-2) * residual.detach().float()).sum(dim=-1).to(pre_mix.dtype)
+                    if need_pre
+                    else None
+                )
+                return dres, dpre
+
+            dres = torch.empty_like(residual) if need_res else None
+            dpre = torch.empty_like(pre_mix) if need_pre else None
+            for s in range(0, t_len, chunk):
+                e = min(t_len, s + chunk)
+                g_c = grad_out[s:e].detach().float().unsqueeze(-2)
+                if dres is not None:
+                    dres[s:e] = (g_c * pre_mix[s:e].detach().float().unsqueeze(-1)).to(
+                        residual.dtype
+                    )
+                if dpre is not None:
+                    dpre[s:e] = (g_c * residual[s:e].detach().float()).sum(dim=-1).to(
+                        pre_mix.dtype
+                    )
             return dres, dpre
 
     return _MHCCollapseFn

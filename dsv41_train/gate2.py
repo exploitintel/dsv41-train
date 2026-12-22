@@ -116,9 +116,11 @@ def run_gate2(
     del model_ref, lora_ref
 
     # 2. Checkpointed backward parity:
-    # Always verify 4-layer segment checkpointing (`adaptive_checkpointing=False`); when
-    # `adaptive_checkpointing=True`, ALSO verify adaptive full-layer caching against the same reference!
-    modes_to_check = [False, True] if adaptive_checkpointing else [False]
+    # Verify 4-layer segment checkpointing (`segment`), NVMe-spilled 1-layer boundaries (`spilled`),
+    # and adaptive full-layer caching (`adaptive`) against the same uncheckpointed reference.
+    modes_to_check: list[tuple[str, bool, str]] = [("segment", False, "0"), ("spilled", False, "1")]
+    if adaptive_checkpointing:
+        modes_to_check.append(("adaptive", True, "0"))
     failures: list[str] = []
     worst_cos = 1.0
     worst_diff = 0.0
@@ -128,8 +130,7 @@ def run_gate2(
     nll_ckpt_f = float("nan")
     nll_diff = 0.0
 
-    for mode_adaptive in modes_to_check:
-        mode_tag = "adaptive" if mode_adaptive else "segment"
+    for mode_tag, mode_adaptive, mode_spill in modes_to_check:
         lora_ckpt = _make_nonzero_lora()
         model_ckpt = DeepSeekV41Model(
             cfg,
@@ -146,6 +147,7 @@ def run_gate2(
             lw,
             checkpoint_segment_layers=checkpoint_segment_layers,
             adaptive_checkpointing=mode_adaptive,
+            spill_boundaries=mode_spill,
         )
         lora_ckpt.sync_grads(ctx.world_size)
 

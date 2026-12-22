@@ -14,6 +14,7 @@ Verified against local-inference-lab/vllm `deepseek_v41/common/rope.py` and
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 from typing import Any
 
@@ -85,6 +86,77 @@ def build_cos_sin(
     return torch.cos(freqs), torch.sin(freqs)
 
 
+def _apply_rope_tail_interleaved_nograd(
+    x: Any,
+    cos: Any,
+    sin: Any,
+    *,
+    inverse: bool = False,
+    chunk_tokens: int = 8_192,
+) -> Any:
+    import torch
+
+    rope_dim = cos.shape[-1] * 2
+    d = x.shape[-1]
+    if rope_dim > d:
+        raise ValueError(f"rope_dim={rope_dim} exceeds last dim D={d}")
+
+    t_len = x.shape[0]
+    split = d - rope_dim
+    out = torch.empty_like(x)
+    step = max(1, int(chunk_tokens))
+
+    for start in range(0, t_len, step):
+        end = min(t_len, start + step)
+        xc = x[start:end]
+        if split > 0:
+            out[start:end, ..., :split] = xc[..., :split]
+        if rope_dim > 0:
+            rot = xc[..., split:].float()
+            even = rot[..., 0::2]
+            odd = rot[..., 1::2]
+            c = cos[start:end].to(rot.device)
+            s = sin[start:end].to(rot.device)
+            if inverse:
+                s = -s
+            while c.ndim < even.ndim:
+                c = c.unsqueeze(-2)
+                s = s.unsqueeze(-2)
+            out_even = even * c - odd * s
+            out_odd = even * s + odd * c
+            out[start:end, ..., split:] = (
+                torch.stack((out_even, out_odd), dim=-1).reshape(*rot.shape).to(x.dtype)
+            )
+    return out
+
+
+@lru_cache(maxsize=1)
+def _get_rope_tail_interleaved_fn():
+    import torch
+
+    class _ApplyRoPETailInterleavedFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, cos, sin, inverse: bool):
+            out = _apply_rope_tail_interleaved_nograd(
+                x.detach(), cos.detach(), sin.detach(), inverse=inverse
+            )
+            ctx.save_for_backward(cos.detach(), sin.detach())
+            ctx.inverse = bool(inverse)
+            return out
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            if not ctx.needs_input_grad[0]:
+                return None, None, None, None
+            cos, sin = ctx.saved_tensors
+            dx = _apply_rope_tail_interleaved_nograd(
+                grad_out.detach(), cos, sin, inverse=not ctx.inverse
+            )
+            return dx, None, None, None
+
+    return _ApplyRoPETailInterleavedFn
+
+
 def apply_rope_tail_interleaved(
     x: Any,
     cos: Any,
@@ -95,31 +167,11 @@ def apply_rope_tail_interleaved(
     """Apply interleaved RoPE (or inverse RoPE) to the LAST `2 * cos.shape[-1]` dims of `x`.
 
     Supports x of shape `[T, D]` or `[T, H, D]`. Positions match dim 0 (`T`).
+    Uses a chunked single-allocation custom autograd Function to avoid PyTorch eager
+    `SliceBackward0` allocating two full-width zero-padded `[T, H, D]` buffers in backward.
     """
-    import torch
-
     rope_dim = cos.shape[-1] * 2
     d = x.shape[-1]
     if rope_dim > d:
         raise ValueError(f"rope_dim={rope_dim} exceeds last dim D={d}")
-
-    nope = x[..., : d - rope_dim]
-    rot = x[..., d - rope_dim :].float()
-
-    even = rot[..., 0::2]
-    odd = rot[..., 1::2]
-
-    c = cos.to(rot.device)
-    s = sin.to(rot.device)
-    if inverse:
-        s = -s
-    while c.ndim < even.ndim:
-        c = c.unsqueeze(-2)
-        s = s.unsqueeze(-2)
-
-    out_even = even * c - odd * s
-    out_odd = even * s + odd * c
-    rotated = torch.stack((out_even, out_odd), dim=-1).reshape(*rot.shape).to(x.dtype)
-    if d == rope_dim:
-        return rotated
-    return torch.cat((nope, rotated), dim=-1)
+    return _get_rope_tail_interleaved_fn().apply(x, cos, sin, bool(inverse))

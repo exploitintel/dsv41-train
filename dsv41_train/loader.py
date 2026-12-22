@@ -19,7 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import DeepSeekV41Config
+from .config import DeepSeekV41Config, engram_on_disk_default
+from .engram_disk import DiskRows
 from .sharding import ShardPolicy, TensorPlacement, classify_tensor
 
 # Byte width per logical element for supported safetensors dtype tags.
@@ -397,6 +398,7 @@ def load_rank_weights(
     *,
     device: str = "cuda",
     engram_device: str | None = None,
+    engram_on_disk: bool | None = None,
 ) -> LoadedShardState:
     """Stream-load all tensors owned by `rank` directly into `device` without BF16 upcasting."""
     import torch
@@ -405,6 +407,8 @@ def load_rank_weights(
     plan = build_load_plan(model_dir, rank, world_size, cfg)
     target_device = torch.device(device)
     engram_dev = torch.device(engram_device or device)
+    if engram_on_disk is None:
+        engram_on_disk = engram_on_disk_default()
 
     mem_before = read_meminfo_gib()
     pswpin_before = read_pswpin()
@@ -429,8 +433,30 @@ def load_rank_weights(
         ordered = sorted(placements, key=lambda p: entries[p.key].data_start)
         with open(shard_path, "rb", buffering=0) as fh:
             _fadvise(fh.fileno(), 0, 0, "POSIX_FADV_RANDOM")
+            file_size = os.fstat(fh.fileno()).st_size
             for p in ordered:
                 entry = entries[p.key]
+                if engram_on_disk and p.policy is ShardPolicy.ENGRAM_ROW_SHARD:
+                    resolve_slice_layout(
+                        entry, row_start=p.row_start, row_end=p.row_end, pad_to_rows=p.pad_to_rows
+                    )
+                    if len(entry.shape) != 2:
+                        raise ValueError(
+                            f"DiskRows expects 2D Engram tensor for {p.key}, got shape {entry.shape}"
+                        )
+                    want_dtypes = ("F8_E4M3",) if p.key.endswith(".weight") else ("F8_E8M0", "U8")
+                    if entry.dtype not in want_dtypes:
+                        raise ValueError(
+                            f"unexpected Engram dtype {entry.dtype!r} for {p.key} (expected {want_dtypes})"
+                        )
+                    if file_size < data_offset + entry.data_end:
+                        raise OSError(
+                            f"truncated Engram shard {shard_path}: size {file_size} < {data_offset + entry.data_end}"
+                        )
+                    tensors[p.key] = DiskRows(
+                        shard_path, data_offset + entry.data_start, entry.shape, engram_dev
+                    )
+                    continue
                 dst_dev = engram_dev if p.policy is ShardPolicy.ENGRAM_ROW_SHARD else target_device
                 tensor = read_tensor_slice_from_file(
                     shard_path,

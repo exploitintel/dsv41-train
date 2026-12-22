@@ -1,19 +1,21 @@
 # Agent Handoff: `dsv41-train`
 
-Start here when picking up `dsv41-train` on an 8-node NVIDIA DGX Spark cluster.
-All local cluster IPs and SSH usernames live strictly in gitignored `cluster.env`
-and `nodes.json` (never committed to Git). For site-specific paths on the head
-node, check `$HOME/dsv41-train-runs/HANDOFF.md` on rank 0.
+Start here when picking up `dsv41-train` on an 8-node or 4-node NVIDIA DGX Spark
+cluster. All local cluster IPs and SSH usernames live strictly in gitignored
+`cluster.env` and `nodes.json` (never committed to Git). For site-specific paths
+on the head node, check `$HOME/dsv41-train-runs/HANDOFF.md` on rank 0.
 
 ## 1. Current Verified State (`DeepSeek-V4.1-Flash-1214` / `spark-ds41f:1214`)
 
-All verification gates (**Gates 0-4**) and the lossless `1214` SM121 speedup
-suite are **VERIFIED PASS**:
+All verification gates (**Gates 0-4** on 8 Sparks and **Gates 0-3 up to `243,042`
+tokens** on 4 Sparks) and the lossless `1214` SM121 speedup suite are **VERIFIED PASS**:
 
-- **Local unit + 2-rank Gloo suite:** `65` tests collected (`64 passed, 1 skipped`
+- **Local unit + 2-rank Gloo suite:** `104` tests collected (`103 passed, 1 skipped`
   when `DSV41_REAL_REPORT_DIR` is unset), covering MXFP8 Triton dequant exactness,
   grouped `wo_a` chunked forward/backward, hybrid MXFP4 MoE + fused Triton SwiGLU,
-  3-tier adaptive checkpointing memory gating, and 2-rank EP/SP gradient parity.
+  3-tier adaptive checkpointing, 2-round switchless ring row exchange, 32-thread
+  NVMe `DiskRows` Engram lookup, unlinked-fd NVMe `SpilledBoundaryStore` bit-exact
+  roundtrips, and 2-rank EP/SP gradient parity.
 - **Unified `spark-ds41f:1214` runtime (training + merge + serving):**
   - `scripts/train_8x.sh` and `scripts/launch-rank.sh` default directly to
     `IMAGE=spark-ds41f:1214`, `MODEL_DIR=/var/tmp/models/DeepSeek-V4.1-Flash-1214`,
@@ -47,6 +49,22 @@ suite are **VERIFIED PASS**:
       `0.840813` vs `0.840921` (`0.013%`), Step 2 `test/nll` `0.747591` vs
       `0.745229`, cluster peak `98.953 GiB`, `0` swap, `242/242` exported PEFT
       tensors finite and non-zero (`lora_A` `min_cosine = 0.999991`).
+- **4-Spark `1214` 256K Gates 0-3 (`WORLD_SIZE=4`, `DSV41_ENGRAM_ON_DISK=1`,
+  `DSV41_SPILL_BOUNDARIES=auto`):**
+  - **Gate 0:** `22.94 - 23.05 GB/s` RoCE v2 AllReduce, `18.54 - 19.78 GB/s`
+    AllToAll, `24,298` tensors (`96` routed experts/layer/rank), `75.482 GiB`
+    static weights (`75.49 GiB` CUDA reserved), `0` swap.
+  - **Gate 1 (`val_bench_8`):** `zero_lora_max_diff = 0.0`, `mean_nll = 0.422482`
+    (`|Delta| = 0.001347 < 0.005` vs 8-Spark `0.421135`).
+  - **Gate 2 (`seq_len = 1,024`, 3-mode `segment` + `spilled` + `adaptive` vs
+    uncheckpointed autograd across all 242 LoRA tensors):** `nll_diff = 0.0`,
+    `min_cosine = 0.998200 - 0.999391`, `max_rel_l2 = 0.028188`, `failures = []`.
+  - **Gate 3 (`seq_len = 243,042`, `T_local = 60,761`/GPU 256K stress step):**
+    `verdict: "pass"` on 4/4 ranks, `mean_nll = 12.354322`, `grad_norm = 0.351010`,
+    `peak_cuda_alloc_gib = 103.444`, `peak_cuda_reserved_gib = 108.299 - 108.611`
+    (`<= 110.0 GiB` cap), `mem_avail_after_gib = 32.98 - 33.03 GiB`,
+    `cgroup_swap_bytes = 0`, `pswpin_delta = 0`, `pswpout_delta = 0`,
+    `elapsed_s = 2,529.4s`.
 - **Full 2-epoch SFT & merge/serve proof (Gate 4):**
   - `140/140` steps (`556/556` rows, `34,366,778` total tokens / `10,194,498`
     loss tokens, `0` non-finite or skipped steps) beat hosted Tinker at every
@@ -59,9 +77,13 @@ suite are **VERIFIED PASS**:
 ## 2. Standard Workflow for a Training Cycle on `spark-ds41f:1214`
 
 1. **Configure `cluster.env` and `nodes.json` on rank 0** from
-   `cluster.env.example` / `nodes.json.example` (gitignored) and stop any live
-   serving containers on the 8 participating Sparks (`scripts/train_8x.sh`
-   refuses to start if any GPU process or container is running).
+   `cluster.env.example` / `nodes.json.example` (gitignored; set `WORLD_SIZE=8`
+   or `WORLD_SIZE=4`, and set `DSV41_ENGRAM_ON_DISK="1"` when `WORLD_SIZE=4`,
+   plus `DSV41_RING_EXCHANGE="1"`, `SKIP_ROCE_GID_CHECK="1"`,
+   `NCCL_CROSS_NIC="1"`, and `NCCL_IB_SUBNET_PREFIX_LEN="30"` on switchless
+   4-node DAC rings) and stop any live serving containers on the participating
+   Sparks (`scripts/train_8x.sh` refuses to start if any GPU process or
+   container is running).
 2. **Pre-tokenize chat JSONL** inside `spark-ds41f:1214` (`--entrypoint python3`)
    using `vllm.tokenizers.deepseek_v41_encoding.render_message(..., thinking_mode="thinking", drop_thinking=False)`
    to emit `--train-tokens-jsonl` and `--val-tokens-jsonl`

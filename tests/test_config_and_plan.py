@@ -86,7 +86,11 @@ def test_alignment_refuses_non_divisible_world_sizes() -> None:
             cfg.validate_ep_alignment(bad)
 
 
-def test_256k_memory_plan_fits_8_sparks_under_112g_cap_and_refuses_4_sparks() -> None:
+def test_256k_memory_plan_fits_8_sparks_under_112g_cap_and_refuses_4_sparks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DSV41_ENGRAM_ON_DISK", raising=False)
+    monkeypatch.delenv("DSV41_SPILL_BOUNDARIES", raising=False)
     cfg = DeepSeekV41Config()
     est8 = estimate_memory_gib(cfg, TrainConfig(world_size=8), seq_len=243_042)
     assert est8.available_gib == 112.0
@@ -121,8 +125,12 @@ def test_train_config_and_seq_len_validation() -> None:
 
 
 def test_cli_plan_exit_codes_and_model_dir(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("DSV41_ENGRAM_ON_DISK", raising=False)
+    monkeypatch.delenv("DSV41_SPILL_BOUNDARIES", raising=False)
     assert cli_main(["plan", "--world-size", "8", "--seq-len", "243042"]) == 0
     out8 = json.loads(capsys.readouterr().out)
     assert out8["lora_target_tensors"] == 121

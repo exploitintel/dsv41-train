@@ -4,9 +4,30 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+ENGRAM_ON_DISK_ENV = "DSV41_ENGRAM_ON_DISK"
+SPILL_BOUNDARIES_ENV = "DSV41_SPILL_BOUNDARIES"
+_VALID_SPILL_MODES = ("auto", "1", "0")
+
+
+def engram_on_disk_default() -> bool:
+    """Whether this cluster reads Engram rows on demand from NVMe (`dsv41_train/engram_disk.py`)."""
+    return os.environ.get(ENGRAM_ON_DISK_ENV, "0") == "1"
+
+
+def spill_boundaries_default() -> str:
+    """Boundary spilling policy (`auto`, `1`, or `0`) from `DSV41_SPILL_BOUNDARIES`."""
+    raw = os.environ.get(SPILL_BOUNDARIES_ENV, "auto").strip().lower()
+    if raw in ("true", "yes", "on"):
+        return "1"
+    if raw in ("false", "no", "off"):
+        return "0"
+    return raw if raw in _VALID_SPILL_MODES else "auto"
 
 
 @dataclass(frozen=True)
@@ -171,9 +192,15 @@ class TrainConfig:
     moe_chunk_tokens: int = 8_192
     # Matches proven --memory=112g container cap on 123.18 GiB DGX Sparks (launch-vllm-tp6.sh).
     available_gib_per_node: float = 112.0
+    engram_on_disk: bool = field(default_factory=engram_on_disk_default)
+    spill_boundaries: str = field(default_factory=spill_boundaries_default)
 
     def validate(self, model: DeepSeekV41Config) -> None:
         model.validate_ep_alignment(self.world_size)
+        if self.spill_boundaries not in _VALID_SPILL_MODES:
+            raise ValueError(
+                f"spill_boundaries must be one of {_VALID_SPILL_MODES}, got {self.spill_boundaries!r}"
+            )
         if self.train_mlp:
             raise ValueError("train_mlp=True is not supported in v1; experts stay frozen")
         if not (self.train_attn or self.train_unembed):
@@ -245,46 +272,44 @@ class MemoryEstimate:
         }
 
 
-def estimate_memory_gib(
+def _compute_plan_components_gib(
     model: DeepSeekV41Config,
     train: TrainConfig,
     *,
-    seq_len: int | None = None,
-) -> MemoryEstimate:
-    """Estimate per-rank peak unified memory (GiB) under EP=W, SP=W, VP=W."""
-    train.validate(model)
-    seq = train.max_seq_len if seq_len is None else seq_len
-    if seq < 1 or seq > model.max_position_embeddings:
-        raise ValueError(
-            f"seq_len={seq} must be within [1, {model.max_position_embeddings}]"
-        )
+    seq: int,
+    use_spill: bool,
+    seg_layers: int,
+    moe_chunk: int,
+    ce_chunk: int,
+) -> tuple[int, float, float, float, float, float, float, float]:
     w = train.world_size
     gib = float(1 << 30)
 
-    # Dense + attention + shared expert MXFP8 weights (replicated) + embed + VP head.
     embed_bytes = model.vocab_size * model.hidden_size * 2
     head_bytes = (model.vocab_size // w) * model.hidden_size * 2
     dense_weights_gib = 10.7 + (embed_bytes + head_bytes) / gib
 
-    # Routed MXFP4 experts: 3 matrices (w1, w2, w3), each hidden * intermediate.
-    # Packed E2M1 = 0.5 B/elem + 1 UE8M0 scale per 32 elems = 17/32 B/elem.
     local_experts = model.n_routed_experts // w
     elems_per_expert = 3 * model.hidden_size * model.moe_intermediate_size
     bytes_per_expert = elems_per_expert * (17.0 / 32.0)
     routed_experts_gib = (model.num_hidden_layers * local_experts * bytes_per_expert) / gib
 
-    # Engram tables: global row-sharded ceil(rows / w), each row = 256 B (E4M3) + 8 B (E8M0) = 264 B.
     engram_bytes = sum(
         math.ceil(rows / w) * (model.engram_head_dim + model.engram_head_dim // 32)
         for rows in model.engram_num_embeddings
     )
+    if train.engram_on_disk:
+        slots = (model.engram_max_ngram_size - 1) * model.engram_n_heads
+        engram_bytes = (
+            len(model.engram_layer_ids)
+            * math.ceil(seq / w)
+            * slots
+            * (model.engram_head_dim + model.engram_head_dim // 32)
+        )
     engram_gib = engram_bytes / gib
 
-    # LoRA (wq_a, wkv, wo_b x 40 + head.weight) in FP32 + FP32 master + FP32 AdamW (m, v) = 16 B/param.
     lora_params = 0
     if train.train_attn:
-        # Verified against real 1017 shard headers:
-        #   wq_a [1280, 5120], wkv [512, 5120], wo_b [5120, o_groups * o_lora_rank = 8192]
         wo_b_in = model.o_groups * model.o_lora_rank
         per_layer = (
             (model.q_lora_rank + model.hidden_size)
@@ -296,38 +321,134 @@ def estimate_memory_gib(
         lora_params += (model.vocab_size + model.hidden_size) * train.lora_rank
     lora_and_optim_gib = (lora_params * 16.0) / gib
 
-    # Segment checkpoint boundaries: [T_local, hc_mult, hidden_size] BF16 per saved segment.
     local_tokens = math.ceil(seq / w)
-    num_segments = model.num_hidden_layers // train.checkpoint_segment_layers
+    num_segments = model.num_hidden_layers // seg_layers
     one_residual_bytes = local_tokens * model.hc_mult * model.hidden_size * 2
-    checkpoint_boundaries_gib = (num_segments * one_residual_bytes) / gib
+    if train.train_attn:
+        resident_boundaries = min(num_segments, 2) if use_spill else num_segments
+        checkpoint_boundaries_gib = (resident_boundaries * one_residual_bytes) / gib
+    else:
+        checkpoint_boundaries_gib = 0.0
 
-    # 4 compressed KV source caches (replicated) + saved top-512 int32 indices for local queries.
     kv_bytes = 0
     for layer_id in model.kv_source_layer_ids:
         ratio = max(1, model.compress_ratios[layer_id])
         kv_bytes += seq * 528 + math.ceil(seq / ratio) * 288
-    idx_bytes = len(model.index_source_layer_ids) * local_tokens * model.index_topk * 4
+    idx_bytes = (
+        len(model.index_source_layer_ids) * local_tokens * model.index_topk * 4
+        if train.train_attn
+        else 0
+    )
     kv_and_indices_gib = (kv_bytes + idx_bytes) / gib
 
-    # Active segment recompute: checkpoint_segment_layers layer-entry residuals + (seg-1) cached mid-layer
-    # residuals from the segment forward pass (avoids 30 redundant Attention forwards per microbatch).
-    segment_recompute_gib = ((2 * train.checkpoint_segment_layers - 1) * one_residual_bytes) / gib
-    # Scale chunk scratch from actual MoE (bounded receive wave) and CE chunk settings
-    # (equals 4.50 GiB at defaults moe_chunk_tokens=8192, ce_chunk_tokens=4096).
+    segment_recompute_gib = (
+        ((2 * seg_layers - 1) * one_residual_bytes) / gib if train.train_attn else 0.0
+    )
     moe_bwd_gib = (
-        4.0 * float(train.moe_chunk_tokens) * float(model.num_experts_per_tok) * float(model.hidden_size) * 2.0
-    ) / gib
-    ce_chunk_gib = (
-        float(train.ce_chunk_tokens) * float(model.vocab_size // w) * 4.0 * 2.0
-    ) / gib
+        (
+            4.0
+            * float(moe_chunk)
+            * float(model.num_experts_per_tok)
+            * float(model.hidden_size)
+            * 2.0
+        )
+        / gib
+        if train.train_attn
+        else 0.0
+    )
+    ce_chunk_gib = (float(ce_chunk) * float(model.vocab_size // w) * 4.0 * 2.0) / gib
     base_runtime_gib = 4.5 - (
         (4.0 * 8_192.0 * float(model.num_experts_per_tok) * float(model.hidden_size) * 2.0) / gib
         + (4_096.0 * float(model.vocab_size // 8) * 8.0) / gib
     )
     chunk_scratch_gib = max(0.5, base_runtime_gib) + moe_bwd_gib + ce_chunk_gib
     workspace_gib = segment_recompute_gib + chunk_scratch_gib
+    return (
+        local_tokens,
+        dense_weights_gib,
+        routed_experts_gib,
+        engram_gib,
+        lora_and_optim_gib,
+        checkpoint_boundaries_gib,
+        kv_and_indices_gib,
+        workspace_gib,
+    )
 
+
+def resolve_execution_plan(
+    model: DeepSeekV41Config,
+    train: TrainConfig,
+    *,
+    seq_len: int | None = None,
+) -> tuple[bool, int, int, int]:
+    """Resolve `(use_spill, eff_seg_layers, eff_moe_chunk, eff_ce_chunk)` for `seq_len`.
+
+    When `spill_boundaries == '1'`, or when `spill_boundaries == 'auto'` with `engram_on_disk`
+    active and in-RAM segment boundaries would leave `< 8.0 GiB` headroom (e.g. >110K..256K on
+    4 Sparks), enables lossless NVMe boundary spilling and tightens segment/chunk sizes.
+    """
+    train.validate(model)
+    seq = train.max_seq_len if seq_len is None else seq_len
+    if seq < 1 or seq > model.max_position_embeddings:
+        raise ValueError(
+            f"seq_len={seq} must be within [1, {model.max_position_embeddings}]"
+        )
+    if not train.train_attn or train.spill_boundaries == "0":
+        return False, train.checkpoint_segment_layers, train.moe_chunk_tokens, train.ce_chunk_tokens
+
+    base_parts = _compute_plan_components_gib(
+        model,
+        train,
+        seq=seq,
+        use_spill=False,
+        seg_layers=train.checkpoint_segment_layers,
+        moe_chunk=train.moe_chunk_tokens,
+        ce_chunk=train.ce_chunk_tokens,
+    )
+    base_total = sum(base_parts[1:])
+    need_auto_spill = (
+        train.spill_boundaries == "auto"
+        and train.engram_on_disk
+        and (train.available_gib_per_node - base_total < 8.0)
+    )
+    if train.spill_boundaries == "1" or need_auto_spill:
+        # 1-layer segments perform the exact same 80 Attention + 80 MoE forwards as 2-layer
+        # segments while eliminating layer_entries[0] residency (~10.4 GiB at Engram layer 14).
+        eff_seg = 1
+        eff_moe = min(train.moe_chunk_tokens, 4_096)
+        eff_ce = min(train.ce_chunk_tokens, 2_048)
+        return True, eff_seg, eff_moe, eff_ce
+
+    return False, train.checkpoint_segment_layers, train.moe_chunk_tokens, train.ce_chunk_tokens
+
+
+def estimate_memory_gib(
+    model: DeepSeekV41Config,
+    train: TrainConfig,
+    *,
+    seq_len: int | None = None,
+) -> MemoryEstimate:
+    """Estimate per-rank peak unified memory (GiB) under EP=W, SP=W, VP=W."""
+    seq = train.max_seq_len if seq_len is None else seq_len
+    use_spill, eff_seg, eff_moe, eff_ce = resolve_execution_plan(model, train, seq_len=seq)
+    (
+        local_tokens,
+        dense_weights_gib,
+        routed_experts_gib,
+        engram_gib,
+        lora_and_optim_gib,
+        checkpoint_boundaries_gib,
+        kv_and_indices_gib,
+        workspace_gib,
+    ) = _compute_plan_components_gib(
+        model,
+        train,
+        seq=seq,
+        use_spill=use_spill,
+        seg_layers=eff_seg,
+        moe_chunk=eff_moe,
+        ce_chunk=eff_ce,
+    )
     total_gib = (
         dense_weights_gib
         + routed_experts_gib
@@ -338,7 +459,7 @@ def estimate_memory_gib(
         + workspace_gib
     )
     return MemoryEstimate(
-        world_size=w,
+        world_size=train.world_size,
         seq_len=seq,
         local_tokens=local_tokens,
         dense_weights_gib=dense_weights_gib,

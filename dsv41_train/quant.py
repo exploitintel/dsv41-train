@@ -638,9 +638,24 @@ def _get_linear_quant_fn():
 
             has_lora = lora_a is not None and lora_b is not None and lora_scaling != 0.0
             if has_lora:
-                h = F.linear(xd.to(lora_a.dtype), lora_a.detach())
-                delta = F.linear(h, lora_b.detach()) * lora_scaling
-                out = (out.float() + delta.float()).to(out.dtype)
+                xd_2d = xd.reshape(-1, xd.shape[-1])
+                out_2d = out.reshape(-1, out.shape[-1])
+                n_rows = xd_2d.shape[0]
+                l_chunk = 8_192
+                la_det = lora_a.detach()
+                lb_det = lora_b.detach()
+                if n_rows <= l_chunk:
+                    h = F.linear(xd_2d.to(la_det.dtype), la_det)
+                    delta = F.linear(h, lb_det) * lora_scaling
+                    out = (out_2d.float() + delta.float()).to(out.dtype).view_as(out)
+                else:
+                    out_merged = torch.empty_like(out_2d)
+                    for s in range(0, n_rows, l_chunk):
+                        e = min(n_rows, s + l_chunk)
+                        h = F.linear(xd_2d[s:e].to(la_det.dtype), la_det)
+                        delta = F.linear(h, lb_det) * lora_scaling
+                        out_merged[s:e] = (out_2d[s:e].float() + delta.float()).to(out.dtype)
+                    out = out_merged.view_as(out)
 
             # Never save dequantized w_f32! Save x only if LoRA grads are needed.
             save_x = x if has_lora else None
@@ -664,48 +679,128 @@ def _get_linear_quant_fn():
             grad_a = None
             grad_b = None
 
-            if need_x:
-                if scale is None:
-                    dx_base = F.linear(g_det.float(), weight.detach().float().t())
-                elif ctx.backend == "sm121" and g_det.is_cuda:
-                    # Keep upstream gradients dY in BF16 and accumulate directly to FP32 via cuBLAS
-                    # BF16-in/FP32-out GEMM (avoiding both 3-bit E4M3 and 7-bit BF16 output rounding).
-                    w_bf16 = dequant_mxfp8_block32_bf16(weight.detach(), scale.detach())
-                    g_bf16_2d = g_det.to(torch.bfloat16).reshape(-1, g_det.shape[-1])
-                    dx_base = mm_f32(g_bf16_2d, w_bf16).view(*g_det.shape[:-1], w_bf16.shape[1])
-                    del w_bf16, g_bf16_2d
-                else:
-                    w_f32 = dequant_mxfp8_block32(weight.detach(), scale.detach())
-                    dx_base = g_det.float() @ w_f32
-                    del w_f32
-            else:
-                dx_base = None
+            g_2d_raw = g_det.reshape(-1, g_det.shape[-1])
+            n_rows = g_2d_raw.shape[0]
+            b_chunk = 8_192
 
-            if has_lora and (need_x or need_a or need_b):
-                assert save_x is not None
-                x_2d = save_x.detach().reshape(-1, save_x.shape[-1]).float()
-                g_2d = g_det.reshape(-1, g_det.shape[-1]).float()
-                la_f32 = lora_a.detach().float()
-                lb_f32 = lora_b.detach().float()
+            if n_rows <= b_chunk:
+                if need_x:
+                    if scale is None:
+                        dx_base = F.linear(g_det.float(), weight.detach().float().t())
+                    elif ctx.backend == "sm121" and g_det.is_cuda:
+                        w_bf16 = dequant_mxfp8_block32_bf16(weight.detach(), scale.detach())
+                        g_bf16_2d = g_2d_raw.to(torch.bfloat16)
+                        dx_base = mm_f32(g_bf16_2d, w_bf16).view(*g_det.shape[:-1], w_bf16.shape[1])
+                        del w_bf16, g_bf16_2d
+                    else:
+                        w_f32 = dequant_mxfp8_block32(weight.detach(), scale.detach())
+                        dx_base = g_det.float() @ w_f32
+                        del w_f32
+                else:
+                    dx_base = None
+
+                if has_lora and (need_x or need_a or need_b):
+                    assert save_x is not None
+                    x_2d = save_x.detach().reshape(-1, save_x.shape[-1]).float()
+                    g_2d = g_2d_raw.float()
+                    la_f32 = lora_a.detach().float()
+                    lb_f32 = lora_b.detach().float()
+                    scale_val = ctx.lora_scaling
+
+                    if need_b:
+                        mid_2d = F.linear(x_2d, la_f32)
+                        grad_b = ((g_2d.t() @ mid_2d) * scale_val).to(lora_b.dtype)
+
+                    if need_a or need_x:
+                        dmid_2d = (g_2d @ lb_f32) * scale_val
+                        if need_a:
+                            grad_a = (dmid_2d.t() @ x_2d).to(lora_a.dtype)
+                        if need_x:
+                            assert dx_base is not None
+                            dx_lora = (dmid_2d @ la_f32).view_as(save_x)
+                            dx_base.add_(dx_lora)
+                            del dx_lora
+
+                if need_x:
+                    assert dx_base is not None
+                    grad_x = dx_base.to(ctx.x_dtype)
+            else:
+                in_features = weight.shape[1]
+                grad_x_2d = (
+                    torch.empty((n_rows, in_features), dtype=ctx.x_dtype, device=g_det.device)
+                    if need_x
+                    else None
+                )
+                w_work = None
+                w_is_bf16 = False
+                if need_x:
+                    if scale is None:
+                        w_work = weight.detach().float()
+                    elif ctx.backend == "sm121" and g_det.is_cuda:
+                        w_work = dequant_mxfp8_block32_bf16(weight.detach(), scale.detach())
+                        w_is_bf16 = True
+                    else:
+                        w_work = dequant_mxfp8_block32(weight.detach(), scale.detach())
+
+                la_f32 = lora_a.detach().float() if has_lora else None
+                lb_f32 = lora_b.detach().float() if has_lora else None
+                x_raw_2d = (
+                    save_x.detach().reshape(n_rows, save_x.shape[-1])
+                    if (has_lora and save_x is not None)
+                    else None
+                )
+                gb_acc = (
+                    torch.zeros_like(lb_f32)
+                    if (need_b and lb_f32 is not None)
+                    else None
+                )
+                ga_acc = (
+                    torch.zeros_like(la_f32)
+                    if (need_a and la_f32 is not None)
+                    else None
+                )
                 scale_val = ctx.lora_scaling
 
-                if need_b:
-                    mid_2d = F.linear(x_2d, la_f32)  # [T, r]
-                    grad_b = ((g_2d.t() @ mid_2d) * scale_val).to(lora_b.dtype)
+                for s in range(0, n_rows, b_chunk):
+                    e = min(n_rows, s + b_chunk)
+                    gc_raw = g_2d_raw[s:e]
+                    dx_c = None
+                    if need_x and w_work is not None:
+                        if scale is None:
+                            dx_c = F.linear(gc_raw.float(), w_work.t())
+                        elif w_is_bf16:
+                            dx_c = mm_f32(gc_raw.to(torch.bfloat16), w_work)
+                        else:
+                            dx_c = gc_raw.float() @ w_work
 
-                if need_a or need_x:
-                    dmid_2d = (g_2d @ lb_f32) * scale_val  # [T, r]
-                    if need_a:
-                        grad_a = (dmid_2d.t() @ x_2d).to(lora_a.dtype)
-                    if need_x:
-                        assert dx_base is not None
-                        dx_lora = (dmid_2d @ la_f32).view_as(save_x)
-                        dx_base.add_(dx_lora)
-                        del dx_lora
+                    if has_lora and (need_x or need_a or need_b):
+                        assert x_raw_2d is not None and la_f32 is not None and lb_f32 is not None
+                        xc_f = x_raw_2d[s:e].float()
+                        gc_f = gc_raw.float()
+                        if gb_acc is not None:
+                            mid_c = F.linear(xc_f, la_f32)
+                            gb_acc.addmm_(gc_f.t(), mid_c, alpha=scale_val)
+                            del mid_c
+                        if need_a or need_x:
+                            dmid_c = (gc_f @ lb_f32) * scale_val
+                            if ga_acc is not None:
+                                ga_acc.addmm_(dmid_c.t(), xc_f)
+                            if dx_c is not None:
+                                dx_c.addmm_(dmid_c, la_f32)
+                            del dmid_c
+                        del xc_f, gc_f
 
-            if need_x:
-                assert dx_base is not None
-                grad_x = dx_base.to(ctx.x_dtype)
+                    if grad_x_2d is not None and dx_c is not None:
+                        grad_x_2d[s:e] = dx_c.to(ctx.x_dtype)
+                    del dx_c
+
+                del w_work
+                if gb_acc is not None and lora_b is not None:
+                    grad_b = gb_acc.to(lora_b.dtype)
+                if ga_acc is not None and lora_a is not None:
+                    grad_a = ga_acc.to(lora_a.dtype)
+                if grad_x_2d is not None:
+                    grad_x = grad_x_2d.view(*g_det.shape[:-1], in_features)
 
             return grad_x, grad_a, grad_b, None, None, None, None
 

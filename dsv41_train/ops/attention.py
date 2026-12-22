@@ -769,23 +769,41 @@ def wo_projection_forward(
 
     t_local, num_heads, head_dim = attn_out.shape
     heads_per_group = num_heads // o_groups
-
-    o_unrot = apply_rope_tail_interleaved(attn_out, cos, sin, inverse=True)
-
     k_per_group = heads_per_group * head_dim
-    o_grouped = o_unrot.reshape(t_local, o_groups, k_per_group)
-    if wo_a_scale is None or (o_lora_rank % 32 == 0 and k_per_group % 32 == 0):
-        mid = linear_grouped_quant_or_bf16(
-            o_grouped, wo_a_weight, wo_a_scale, groups=o_groups, backend=backend
+    can_grouped = wo_a_scale is None or (o_lora_rank % 32 == 0 and k_per_group % 32 == 0)
+    wo_chunk = 8_192
+
+    def _project_wo_a_slice(a_slice: Any, c_slice: Any, s_slice: Any) -> Any:
+        s_len = a_slice.shape[0]
+        o_g = apply_rope_tail_interleaved(a_slice, c_slice, s_slice, inverse=True).reshape(
+            s_len, o_groups, k_per_group
         )
-    else:
+        if can_grouped:
+            return linear_grouped_quant_or_bf16(
+                o_g, wo_a_weight, wo_a_scale, groups=o_groups, backend=backend
+            )
         group_outs = []
         for g in range(o_groups):
             r0, r1 = g * o_lora_rank, (g + 1) * o_lora_rank
             w_g = wo_a_weight[r0:r1]
-            s_g = wo_a_scale[r0 // 32 : r1 // 32]
-            group_outs.append(linear_quant_or_bf16(o_grouped[:, g, :], w_g, s_g, backend=backend))
-        mid = torch.cat(group_outs, dim=-1)
+            s_g = wo_a_scale[r0 // 32 : r1 // 32] if wo_a_scale is not None else None
+            group_outs.append(linear_quant_or_bf16(o_g[:, g, :], w_g, s_g, backend=backend))
+        return torch.cat(group_outs, dim=-1)
+
+    if t_local <= wo_chunk:
+        mid = _project_wo_a_slice(attn_out, cos, sin)
+    else:
+        mid_chunks = [
+            _project_wo_a_slice(a_c, c_c, s_c)
+            for a_c, c_c, s_c in zip(
+                torch.split(attn_out, wo_chunk, dim=0),
+                torch.split(cos, wo_chunk, dim=0),
+                torch.split(sin, wo_chunk, dim=0),
+            )
+        ]
+        mid = torch.cat(mid_chunks, dim=0)
+        del mid_chunks
+    del attn_out
 
     la, lb, lscale = lora_wo_b if lora_wo_b is not None else (None, None, 0.0)
     return linear_quant_or_bf16(
@@ -883,13 +901,13 @@ def attention_layer_forward(
     ).view(t_local, cfg.num_attention_heads, cfg.head_dim)
     q = apply_rope_tail_interleaved(q, cos_local, sin_local, inverse=False)
 
-    # Zero SP padded tail tokens via torch.where so even non-finite tail slots never contaminate SWA.
+    # Zero SP padded tail tokens via scalar 0.0 torch.where (cleanses non-finite tail slots with 0 extra zeros_like buffer).
     sp_start = rank * t_local
     if sp_start + t_local > full_seq_len:
         valid_n = max(0, full_seq_len - sp_start)
         valid_mask = torch.arange(t_local, device=x_local.device) < valid_n
-        kv_swa = torch.where(valid_mask.unsqueeze(-1), kv_swa, torch.zeros_like(kv_swa))
-        q = torch.where(valid_mask.view(t_local, 1, 1), q, torch.zeros_like(q))
+        kv_swa = torch.where(valid_mask.unsqueeze(-1), kv_swa, 0.0)
+        q = torch.where(valid_mask.view(t_local, 1, 1), q, 0.0)
 
     # 2. Sliding-window left-neighbor halo exchange across SP ranks (~130 KB/layer).
     kv_swa_halo, halo_len = exchange_swa_halo(
@@ -1003,9 +1021,11 @@ def attention_layer_forward(
     )
     del q, kv_swa_halo
 
-    # 6. Inverse RoPE -> grouped wo_a -> wo_b (+ LoRA).
+    # 6. Inverse RoPE -> grouped wo_a -> wo_b (+ LoRA); pop attn_box so 3.7 GiB attn_out frees inside wo_projection_forward.
+    attn_box = [attn_out]
+    del attn_out
     out = wo_projection_forward(
-        attn_out,
+        attn_box.pop(),
         cos_local,
         sin_local,
         wo_a_weight=weights[f"{prefix}.wo_a.weight"],
