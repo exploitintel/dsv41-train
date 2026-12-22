@@ -695,6 +695,12 @@ class DeepSeekV41Model:
         self._inv_freq_yarn = compute_inv_freq(
             rope_dim=cfg.qk_rope_head_dim, compress_ratio=1, device=device
         )
+        from .engram_disk import DiskRows
+
+        self._has_disk_engram = any(
+            isinstance(self.weights.get(f"layers.{lid}.engram.embed.weight"), DiskRows)
+            for lid in cfg.engram_layer_ids
+        )
 
     def _shard_sequence(self, x: Any, *, pad_value: Any = 0) -> tuple[Any, int, int]:
         """Pad dim 0 to a multiple of world_size and return `(local_slice, start_idx, full_len)`."""
@@ -982,14 +988,24 @@ class DeepSeekV41Model:
         if cfg.num_hidden_layers == 40:
             from .config import TrainConfig, estimate_memory_gib
 
+            lora_r = self.lora.rank if self.lora is not None else 32
+            has_unembed = self.lora is not None and ("head.weight" in self.lora.target_map)
+            has_attn = self.lora is not None and any(
+                k != "head.weight" for k in self.lora.target_map
+            )
             base_tcfg = TrainConfig(
                 world_size=self.world_size,
                 max_seq_len=max(2, full_len),
+                lora_rank=lora_r,
+                train_attn=has_attn or (not has_unembed),
+                train_unembed=has_unembed,
                 checkpoint_segment_layers=checkpoint_segment_layers,
                 adaptive_checkpointing=False,
                 moe_chunk_tokens=self.moe_chunk_tokens,
                 ce_chunk_tokens=self.ce_chunk_tokens,
                 available_gib_per_node=self.available_gib,
+                engram_on_disk=self._has_disk_engram,
+                spill_boundaries="0",
             )
             base_est = estimate_memory_gib(cfg, base_tcfg, seq_len=full_len)
             spare_gib = base_est.headroom_gib - 8.0
@@ -1035,6 +1051,54 @@ class DeepSeekV41Model:
         engram_hashes_by_layer: dict[int, Any] | None = None,
         full_cache_max_t_local: int = 8_192,
         routed_cache_max_t_local: int = 20_480,
+        spill_boundaries: str | None = None,
+        spill_dir: str | None = None,
+        allow_ram_spill_fs: bool = False,
+    ) -> tuple[Any, float, float]:
+        """Memory-bounded adaptive/segment-checkpointed forward + backward pass for 256K LoRA training."""
+        from .engram_disk import clear_disk_engram_caches
+
+        saved_moe_chunk = self.moe_chunk_tokens
+        saved_ce_chunk = self.ce_chunk_tokens
+        self._active_seg_store = None
+        try:
+            return self._forward_backward_loss_impl(
+                input_ids,
+                loss_weights,
+                checkpoint_segment_layers=checkpoint_segment_layers,
+                adaptive_checkpointing=adaptive_checkpointing,
+                loss_scale=loss_scale,
+                engram_hashes_by_layer=engram_hashes_by_layer,
+                full_cache_max_t_local=full_cache_max_t_local,
+                routed_cache_max_t_local=routed_cache_max_t_local,
+                spill_boundaries=spill_boundaries,
+                spill_dir=spill_dir,
+                allow_ram_spill_fs=allow_ram_spill_fs,
+            )
+        finally:
+            store = getattr(self, "_active_seg_store", None)
+            self._active_seg_store = None
+            if store is not None:
+                store.close()
+            self.moe_chunk_tokens = saved_moe_chunk
+            self.ce_chunk_tokens = saved_ce_chunk
+            if self._has_disk_engram:
+                clear_disk_engram_caches(self.weights)
+
+    def _forward_backward_loss_impl(
+        self,
+        input_ids: Any,
+        loss_weights: Any,
+        *,
+        checkpoint_segment_layers: int = 4,
+        adaptive_checkpointing: bool = True,
+        loss_scale: float = 1.0,
+        engram_hashes_by_layer: dict[int, Any] | None = None,
+        full_cache_max_t_local: int = 8_192,
+        routed_cache_max_t_local: int = 20_480,
+        spill_boundaries: str | None = None,
+        spill_dir: str | None = None,
+        allow_ram_spill_fs: bool = False,
     ) -> tuple[Any, float, float]:
         """Memory-bounded adaptive/segment-checkpointed forward + backward pass for 256K LoRA training.
 
@@ -1088,13 +1152,53 @@ class DeepSeekV41Model:
         )
         lora_dict = self.lora.as_layer_dict() if self.lora is not None else {}
         has_layer_lora = any(k != "head.weight" for k in lora_dict)
-        num_segments = cfg.num_hidden_layers // checkpoint_segment_layers
 
-        if has_layer_lora:
+        from .checkpoint_spill import SpilledBoundaryStore
+        from .config import (
+            _VALID_SPILL_MODES,
+            TrainConfig,
+            resolve_execution_plan,
+            spill_boundaries_default,
+        )
+        from .engram_disk import DiskRows
+
+        spill_policy = spill_boundaries_default() if spill_boundaries is None else spill_boundaries
+        if spill_policy not in _VALID_SPILL_MODES:
+            raise ValueError(
+                f"spill_boundaries must be one of {_VALID_SPILL_MODES}, got {spill_policy!r}"
+            )
+        if cfg.num_hidden_layers == 40 and has_layer_lora:
+            lora_r = self.lora.rank if self.lora is not None else 32
+            exec_tcfg = TrainConfig(
+                world_size=self.world_size,
+                max_seq_len=max(2, full_len),
+                lora_rank=lora_r,
+                train_attn=has_layer_lora,
+                train_unembed=("head.weight" in lora_dict),
+                checkpoint_segment_layers=checkpoint_segment_layers,
+                adaptive_checkpointing=adaptive_checkpointing,
+                moe_chunk_tokens=self.moe_chunk_tokens,
+                ce_chunk_tokens=self.ce_chunk_tokens,
+                available_gib_per_node=self.available_gib,
+                engram_on_disk=self._has_disk_engram,
+                spill_boundaries=spill_policy,
+            )
+            use_spill, eff_seg_layers, eff_moe_chunk, eff_ce_chunk = resolve_execution_plan(
+                cfg, exec_tcfg, seq_len=full_len
+            )
+        else:
+            use_spill = bool(has_layer_lora and spill_policy == "1")
+            eff_seg_layers = 1 if use_spill else checkpoint_segment_layers
+            eff_moe_chunk = min(self.moe_chunk_tokens, 4_096) if use_spill else self.moe_chunk_tokens
+            eff_ce_chunk = min(self.ce_chunk_tokens, 2_048) if use_spill else self.ce_chunk_tokens
+
+        num_segments = cfg.num_hidden_layers // eff_seg_layers
+
+        if has_layer_lora and not use_spill:
             full_layer_cache, cache_all_y_routed, cache_top_y_routed = self._select_adaptive_cache_mode(
                 full_len=full_len,
                 t_local=t_local,
-                checkpoint_segment_layers=checkpoint_segment_layers,
+                checkpoint_segment_layers=eff_seg_layers,
                 adaptive_checkpointing=adaptive_checkpointing,
                 full_cache_max_t_local=full_cache_max_t_local,
                 routed_cache_max_t_local=routed_cache_max_t_local,
@@ -1102,10 +1206,18 @@ class DeepSeekV41Model:
         else:
             full_layer_cache = cache_all_y_routed = cache_top_y_routed = False
 
+        self.moe_chunk_tokens = eff_moe_chunk
+        self.ce_chunk_tokens = eff_ce_chunk
+
+        seg_store = SpilledBoundaryStore(
+            num_segments if (has_layer_lora and not full_layer_cache) else 0,
+            enabled=use_spill,
+            spill_dir=spill_dir,
+            allow_ram_fs=allow_ram_spill_fs,
+        ).__enter__()
+        self._active_seg_store = seg_store
+
         # Phase 1: Full forward pass under no_grad.
-        seg_boundaries: list[tuple[Any, Any] | None] = (
-            [None] * num_segments if (has_layer_lora and not full_layer_cache) else []
-        )
         phase1_y_routed: list[Any | None] = [None] * cfg.num_hidden_layers if has_layer_lora else []
         full_cache_entries: list[list[Any] | None] = (
             [None] * cfg.num_hidden_layers if full_layer_cache else []
@@ -1234,12 +1346,12 @@ class DeepSeekV41Model:
                     del r_in_keep, p_in_keep, r_e_p1, eng_kv_p1, r_mid_p1, p_mid_p1
                     del x_f_p1, post_f_p1, comb_f_p1, ffn_o_p1, y_routed_p1, next_res, next_pre
                 else:
-                    if has_layer_lora and layer_id % checkpoint_segment_layers == 0:
-                        seg_idx = layer_id // checkpoint_segment_layers
-                        seg_boundaries[seg_idx] = (residual.detach().clone(), pre_mix.detach().clone())
+                    if has_layer_lora and layer_id % eff_seg_layers == 0:
+                        seg_idx = layer_id // eff_seg_layers
+                        seg_store.put(seg_idx, residual, pre_mix)
                     need_p1_routed = has_layer_lora and (
                         cache_all_y_routed
-                        or (cache_top_y_routed and ((layer_id + 1) % checkpoint_segment_layers == 0))
+                        or (cache_top_y_routed and ((layer_id + 1) % eff_seg_layers == 0))
                     )
                     if need_p1_routed:
                         residual, pre_mix, y_r_p1 = self._run_layer(
@@ -1290,6 +1402,12 @@ class DeepSeekV41Model:
                 backend=self.backend,
             )
             del residual, pre_mix, hidden_local, fwd_shared
+            if self._has_disk_engram:
+                from .engram_disk import clear_disk_engram_caches
+
+                clear_disk_engram_caches(self.weights)
+            if use_spill and device.type == "cuda":
+                torch.cuda.empty_cache()
 
         # Phase 2: Chunked SP+VP CE forward + backward.
         # For head-only training (`not has_layer_lora`), skip `d_hidden` completely.
@@ -1332,6 +1450,8 @@ class DeepSeekV41Model:
         d_residual = f_res_leaf.grad.detach()
         d_pre_mix = f_pre_leaf.grad.detach()
         del final_residual, final_pre_mix, f_res_leaf, f_pre_leaf, f_out, d_hidden
+        if use_spill and device.type == "cuda":
+            torch.cuda.empty_cache()
 
         # Phase 3: Reverse sublayer-serialized backward.
         # Every collective executes in deterministic total order on every rank:
@@ -1378,16 +1498,60 @@ class DeepSeekV41Model:
                 cached_routed_out=y_routed_cached,
             )
             res_out = mhc_post(ffn_out, res_mid_leaf, post_f, comb_f)
-            torch.autograd.backward([res_out, pre_out], [d_res_in, d_pre_in])
+            del ffn_out, post_f, comb_f
+            bwd_ffn_roots = [res_out, pre_out]
+            bwd_ffn_grads = [d_res_in, d_pre_in]
+            del res_out, pre_out, d_res_in, d_pre_in
+            torch.autograd.backward(bwd_ffn_roots, bwd_ffn_grads)
+            del bwd_ffn_roots, bwd_ffn_grads
             assert res_mid_leaf.grad is not None and pre_mid_leaf.grad is not None
             d_res_mid = res_mid_leaf.grad.detach()
             d_pre_mid = pre_mid_leaf.grad.detach()
-            del d_res_in, d_pre_in, y_routed_cached
-            del res_mid_ng, pre_mid_ng, res_mid_leaf, pre_mid_leaf, x_ffn, post_f, comb_f, pre_out, ffn_out, res_out
+            del y_routed_cached
+            del res_mid_ng, pre_mid_ng, res_mid_leaf, pre_mid_leaf, x_ffn
+            if use_spill and device.type == "cuda":
+                torch.cuda.empty_cache()
 
             # Pop Step C inputs from entry_box so they free immediately after Step E.
             pre_layer_in, r_e = entry_box[1], entry_box[2]
             entry_box[1] = entry_box[2] = None
+            if r_e is None:
+                from .ops.engram import compute_engram_kv_sp, engram_gate_apply
+
+                assert entry_box[0] is not None and lid in cfg.engram_layer_ids
+                idx_i = cfg.engram_layer_ids.index(lid)
+                table_rows = cfg.engram_num_embeddings[idx_i]
+                shard_rows = math.ceil(table_rows / self.world_size)
+                e_start = min(table_rows, self.rank * shard_rows)
+                e_end = min(table_rows, e_start + shard_rows)
+                with torch.no_grad():
+                    eng_kv_re = (
+                        entry_box[3]
+                        if entry_box[3] is not None
+                        else compute_engram_kv_sp(
+                            engram_hashes_full[lid],
+                            t_local=entry_box[0].shape[0],
+                            embed_weight_fp8=self.weights[f"layers.{lid}.engram.embed.weight"],
+                            embed_scale_u8=self.weights[f"layers.{lid}.engram.embed.scale"],
+                            wkv_weight=self.weights[f"layers.{lid}.engram.wkv.weight"],
+                            wkv_scale=self.weights.get(f"layers.{lid}.engram.wkv.scale"),
+                            shard_start=e_start,
+                            shard_end=e_end,
+                            rank=self.rank,
+                            world_size=self.world_size,
+                            backend=self.backend,
+                        )
+                    )
+                    r_e = engram_gate_apply(
+                        entry_box[0],
+                        eng_kv_re,
+                        self.weights[f"layers.{lid}.engram.q_weight"],
+                        self.weights[f"layers.{lid}.engram.k_weight"],
+                        eps=cfg.rms_norm_eps,
+                        token_mask=token_mask_local,
+                        backend=self.backend,
+                    )
+                    del eng_kv_re
 
             # Step C: Attention sublayer backward (ONLY collective: SWA halo P2P).
             r_e_leaf = r_e.detach().requires_grad_(True)
@@ -1433,10 +1597,14 @@ class DeepSeekV41Model:
                 monotonic_positions=True,
             )
             res_mid_live = mhc_post(attn_out, r_e_leaf, post_a, comb_a)
-            torch.autograd.backward([res_mid_live, pre_mid_live], [d_res_mid, d_pre_mid])
+            del attn_out, post_a, comb_a
+            bwd_attn_roots = [res_mid_live, pre_mid_live]
+            bwd_attn_grads = [d_res_mid, d_pre_mid]
+            del res_mid_live, pre_mid_live, d_res_mid, d_pre_mid
+            torch.autograd.backward(bwd_attn_roots, bwd_attn_grads)
+            del bwd_attn_roots, bwd_attn_grads
             assert x_attn_leaf.grad is not None and r_e_leaf.grad is not None
             dx_attn = x_attn_leaf.grad.detach()
-            del d_res_mid, d_pre_mid
 
             if kv_src is not None and kv_leaf is not None and kv_leaf.grad is not None:
                 g_kv = kv_leaf.grad.detach().float()
@@ -1444,7 +1612,9 @@ class DeepSeekV41Model:
                     dkv_source_acc[kv_src].add_(g_kv)
                 else:
                     dkv_source_acc[kv_src] = g_kv
-            del attn_out, res_mid_live, pre_mid_live, post_a, comb_a, attn_bwd_shared, kv_leaf
+            del attn_bwd_shared, kv_leaf
+            if saved_topk_by_layer is not None and lid in cfg.index_source_layer_ids:
+                saved_topk_by_layer.pop(lid, None)
 
             # Step D: KV compressor backward (ONLY on KV source layers; single all_reduce).
             if lid in cfg.kv_source_layer_ids:
@@ -1475,13 +1645,33 @@ class DeepSeekV41Model:
             next_d_pre_mix = pre_in_leaf.grad.detach()
             del x_attn_live, x_attn_leaf, dx_attn, r_e_leaf, pre_in_leaf, r_e, pre_layer_in
 
-            # Step F: EngramGate backward reusing `engram_kv_cached` (0 collectives!).
+            # Step F: EngramGate backward reusing `engram_kv_cached` (or recomputing locally from warm DiskRows; 0 collectives!).
             res_layer_in, engram_kv_cached = entry_box[0], entry_box[3]
             entry_box[0] = entry_box[3] = None
             if lid in cfg.engram_layer_ids:
-                from .ops.engram import engram_gate_apply
+                from .ops.engram import compute_engram_kv_sp, engram_gate_apply
 
-                assert engram_kv_cached is not None and res_layer_in is not None
+                assert res_layer_in is not None
+                if engram_kv_cached is None:
+                    idx_i = cfg.engram_layer_ids.index(lid)
+                    table_rows = cfg.engram_num_embeddings[idx_i]
+                    shard_rows = math.ceil(table_rows / self.world_size)
+                    e_start = min(table_rows, self.rank * shard_rows)
+                    e_end = min(table_rows, e_start + shard_rows)
+                    with torch.no_grad():
+                        engram_kv_cached = compute_engram_kv_sp(
+                            engram_hashes_full[lid],
+                            t_local=res_layer_in.shape[0],
+                            embed_weight_fp8=self.weights[f"layers.{lid}.engram.embed.weight"],
+                            embed_scale_u8=self.weights[f"layers.{lid}.engram.embed.scale"],
+                            wkv_weight=self.weights[f"layers.{lid}.engram.wkv.weight"],
+                            wkv_scale=self.weights.get(f"layers.{lid}.engram.wkv.scale"),
+                            shard_start=e_start,
+                            shard_end=e_end,
+                            rank=self.rank,
+                            world_size=self.world_size,
+                            backend=self.backend,
+                        )
                 res_eng_leaf = res_layer_in.detach().requires_grad_(True)
                 r_eng_out = engram_gate_apply(
                     res_eng_leaf,
@@ -1496,6 +1686,10 @@ class DeepSeekV41Model:
                 assert res_eng_leaf.grad is not None
                 next_d_residual = res_eng_leaf.grad.detach()
                 del res_eng_leaf, r_eng_out, d_r_e_total, engram_kv_cached
+                for suffix in ("weight", "scale"):
+                    w_obj = self.weights.get(f"layers.{lid}.engram.embed.{suffix}")
+                    if isinstance(w_obj, DiskRows):
+                        w_obj.clear()
             else:
                 next_d_residual = d_r_e_total
                 del d_r_e_total, engram_kv_cached
@@ -1511,12 +1705,11 @@ class DeepSeekV41Model:
                 _backward_one_layer(lid, entry_box, grad_box)
                 del entry_box
         else:
+            seg_store.start_backward_prefetch()
             for seg in range(num_segments - 1, -1, -1):
-                l_start = seg * checkpoint_segment_layers
-                l_end = l_start + checkpoint_segment_layers
-                boundary = seg_boundaries[seg]
-                assert boundary is not None
-                seg_boundaries[seg] = None
+                l_start = seg * eff_seg_layers
+                l_end = l_start + eff_seg_layers
+                boundary = seg_store.pop(seg, device=device)
 
                 # Entry list: [res_in_if_engram, pre_in, r_e, engram_kv, res_mid, pre_mid, y_routed].
                 layer_entries: list[list[Any] | None] = []
@@ -1577,9 +1770,10 @@ class DeepSeekV41Model:
                                     return_routed=True,
                                 )
                             r_keep = r_in_saved if (lid in cfg.engram_layer_ids) else None
-                            layer_entries.append([r_keep, p_in_saved, r_e_s, eng_kv_s, r_mid_s, p_mid_s, y_r_s])
+                            eng_keep = None if self._has_disk_engram else eng_kv_s
+                            layer_entries.append([r_keep, p_in_saved, r_e_s, eng_keep, r_mid_s, p_mid_s, y_r_s])
                             r_tmp = mhc_post(ffn_o_ng, r_mid_s, post_f_ng, comb_f_ng)
-                            del x_f_ng, post_f_ng, comb_f_ng, ffn_o_ng, p1_yr, r_keep
+                            del x_f_ng, post_f_ng, comb_f_ng, ffn_o_ng, p1_yr, r_keep, eng_keep
                         else:
                             top_yr = phase1_y_routed[lid]
                             phase1_y_routed[lid] = None
@@ -1599,8 +1793,8 @@ class DeepSeekV41Model:
                             r_e_top, eng_kv_top, res_mid_top, pre_mid_top = _run_engram_and_attn_with_shared(
                                 lid, entry_box[0], entry_box[1], seg_fwd_shared, skip_kv_comp=True
                             )
-                        entry_box[2] = r_e_top
-                        entry_box[3] = eng_kv_top
+                        entry_box[2] = None if (use_spill and lid in cfg.engram_layer_ids) else r_e_top
+                        entry_box[3] = None if (self._has_disk_engram or use_spill) else eng_kv_top
                         entry_box[4] = res_mid_top
                         entry_box[5] = pre_mid_top
                         del r_e_top, eng_kv_top, res_mid_top, pre_mid_top
@@ -1611,6 +1805,8 @@ class DeepSeekV41Model:
                     _backward_one_layer(lid, entry_box, grad_box)
                     del entry_box
                 layer_entries.clear()
+                if use_spill and device.type == "cuda":
+                    torch.cuda.empty_cache()
         grad_box.clear()
 
         return mean_nll.detach(), nll_sum, w_sum
@@ -1635,20 +1831,26 @@ class DeepSeekV41Model:
             input_ids, loss_weights, engram_hashes_by_layer
         )
 
-        hidden_local = self.forward_hidden(
-            input_ids, engram_hashes_by_layer=engram_hashes_by_layer
-        )
-        lora_head = (
-            self.lora.as_layer_dict().get("head.weight") if self.lora is not None else None
-        )
-        return sp_chunked_vocab_parallel_ce_loss(
-            hidden_local,
-            input_ids,
-            loss_weights,
-            self.weights["head.weight"],
-            rank=self.rank,
-            world_size=self.world_size,
-            vocab_size=self.cfg.vocab_size,
-            lora_head=lora_head,
-            chunk_tokens=self.ce_chunk_tokens,
-        )
+        try:
+            hidden_local = self.forward_hidden(
+                input_ids, engram_hashes_by_layer=engram_hashes_by_layer
+            )
+            lora_head = (
+                self.lora.as_layer_dict().get("head.weight") if self.lora is not None else None
+            )
+            return sp_chunked_vocab_parallel_ce_loss(
+                hidden_local,
+                input_ids,
+                loss_weights,
+                self.weights["head.weight"],
+                rank=self.rank,
+                world_size=self.world_size,
+                vocab_size=self.cfg.vocab_size,
+                lora_head=lora_head,
+                chunk_tokens=self.ce_chunk_tokens,
+            )
+        finally:
+            if self._has_disk_engram:
+                from .engram_disk import clear_disk_engram_caches
+
+                clear_disk_engram_caches(self.weights)

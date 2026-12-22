@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# train_8x.sh - orchestrate dsv41-train across an 8-node DGX Spark cluster (run on rank 0).
+# train_8x.sh - orchestrate dsv41-train across an 8-node or 4-node DGX Spark cluster (run on rank 0).
 # Refuses to start if any live container or bare-metal GPU workload exists on any rank.
 # Copy cluster.env.example to cluster.env (gitignored) to configure your node IPs and SSH user.
 #
@@ -60,6 +60,14 @@ validate_world_size() {
     1|2|4|8) ;;
     *) echo "WORLD_SIZE must be 1, 2, 4, or 8 (got $WORLD_SIZE)" >&2; exit 2 ;;
   esac
+  if [ "${#ALL[@]}" -lt "$WORLD_SIZE" ] || [ "${#NODE_NUM[@]}" -lt "$WORLD_SIZE" ]; then
+    echo "ALL (${#ALL[@]}) and NODE_NUM (${#NODE_NUM[@]}) must each have >= WORLD_SIZE ($WORLD_SIZE) entries" >&2
+    exit 2
+  fi
+  if [ "${DSV41_RING_EXCHANGE:-0}" = "1" ] && [ "$WORLD_SIZE" -ne 4 ]; then
+    echo "DSV41_RING_EXCHANGE=1 requires WORLD_SIZE=4 (got $WORLD_SIZE)" >&2
+    exit 2
+  fi
 }
 
 require_head_host() {
@@ -155,13 +163,15 @@ preflight() {
     on "$r" "docker image inspect $img_q >/dev/null 2>&1" || { echo "rank $r ${ALL[$r]}: missing image $IMAGE" >&2; exit 3; }
     on "$r" "test -f $model_q/model.safetensors.index.json" || { echo "rank $r ${ALL[$r]}: missing model $MODEL_DIR" >&2; exit 3; }
 
-    # Dual-rail RoCE v2 GID index 3 check via sysfs.
-    g=$(on "$r" 'for d in rocep1s0f0 roceP2p1s0f0; do echo "$(cat /sys/class/infiniband/$d/ports/1/gid_attrs/types/3 2>/dev/null) $(cut -c31- /sys/class/infiniband/$d/ports/1/gids/3 2>/dev/null)"; done' | tr '\n' ' ')
-    n=${NODE_NUM[$r]}
-    want=$(printf 'RoCE v2 0a1e:00%02x RoCE v2 0a1e:01%02x ' "$n" "$n")
-    if [ "$g" != "$want" ]; then
-      echo "rank $r ${ALL[$r]} (node $n): RoCE GID 3 is [$g], want [$want] (check dual-rail fabric IPv4 configuration)" >&2
-      exit 3
+    # Dual-rail switched RoCE v2 GID index 3 check via sysfs (skipped on switchless rings or when SKIP_ROCE_GID_CHECK=1).
+    if [ "${SKIP_ROCE_GID_CHECK:-0}" != "1" ] && [ "${DSV41_RING_EXCHANGE:-0}" != "1" ]; then
+      g=$(on "$r" 'for d in rocep1s0f0 roceP2p1s0f0; do echo "$(cat /sys/class/infiniband/$d/ports/1/gid_attrs/types/3 2>/dev/null) $(cut -c31- /sys/class/infiniband/$d/ports/1/gids/3 2>/dev/null)"; done' | tr '\n' ' ')
+      n=${NODE_NUM[$r]}
+      want=$(printf 'RoCE v2 0a1e:00%02x RoCE v2 0a1e:01%02x ' "$n" "$n")
+      if [ "$g" != "$want" ]; then
+        echo "rank $r ${ALL[$r]} (node $n): RoCE GID 3 is [$g], want [$want] (check dual-rail fabric IPv4 configuration)" >&2
+        exit 3
+      fi
     fi
   done
 
@@ -202,7 +212,8 @@ run_distributed() {
   preflight
 
   local r env_str cmd_q name_q
-  local ws_q ma_q mp_q img_q md_q rd_q cd_q
+  local ws_q ma_q mp_q img_q md_q rd_q cd_q eod_q rex_q spb_q spd_q
+  local hca_q cnic_q pfx_q nsock_q gsock_q
   printf -v ws_q '%q' "$WORLD_SIZE"
   printf -v ma_q '%q' "$MASTER_ADDR"
   printf -v mp_q '%q' "$MASTER_PORT"
@@ -211,8 +222,17 @@ run_distributed() {
   printf -v md_q '%q' "$MODEL_DIR"
   printf -v rd_q '%q' "$RUNS_DIR"
   printf -v cd_q '%q' "$CACHE_DIR"
+  printf -v eod_q '%q' "${DSV41_ENGRAM_ON_DISK:-0}"
+  printf -v rex_q '%q' "${DSV41_RING_EXCHANGE:-0}"
+  printf -v spb_q '%q' "${DSV41_SPILL_BOUNDARIES:-auto}"
+  printf -v spd_q '%q' "${DSV41_SPILL_DIR:-}"
+  printf -v hca_q '%q' "${NCCL_IB_HCA:-rocep1s0f0,roceP2p1s0f0}"
+  printf -v cnic_q '%q' "${NCCL_CROSS_NIC:-0}"
+  printf -v pfx_q '%q' "${NCCL_IB_SUBNET_PREFIX_LEN:-24}"
+  printf -v nsock_q '%q' "${NCCL_SOCKET_IFNAME:-enp1s0f0np0}"
+  printf -v gsock_q '%q' "${GLOO_SOCKET_IFNAME:-enp1s0f0np0}"
   printf -v cmd_q '%q ' "$@"
-  env_str="WORLD_SIZE=$ws_q MASTER_ADDR=$ma_q MASTER_PORT=$mp_q NAME=$name_q IMAGE=$img_q MODEL_DIR=$md_q RUNS_DIR=$rd_q CACHE_DIR=$cd_q TRAIN_DIR=\$HOME/dsv41-train"
+  env_str="WORLD_SIZE=$ws_q MASTER_ADDR=$ma_q MASTER_PORT=$mp_q NAME=$name_q IMAGE=$img_q MODEL_DIR=$md_q RUNS_DIR=$rd_q CACHE_DIR=$cd_q DSV41_ENGRAM_ON_DISK=$eod_q DSV41_RING_EXCHANGE=$rex_q DSV41_SPILL_BOUNDARIES=$spb_q DSV41_SPILL_DIR=$spd_q NCCL_IB_HCA=$hca_q NCCL_CROSS_NIC=$cnic_q NCCL_IB_SUBNET_PREFIX_LEN=$pfx_q NCCL_SOCKET_IFNAME=$nsock_q GLOO_SOCKET_IFNAME=$gsock_q TRAIN_DIR=\$HOME/dsv41-train"
 
   local cleanup_needed=1
   cleanup() {

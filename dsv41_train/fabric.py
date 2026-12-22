@@ -9,6 +9,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from .ops.exchange import exchange_rows
+
 
 @dataclass(frozen=True)
 class DistContext:
@@ -147,7 +149,7 @@ def run_fabric_gate(
     a2a_recv = torch.empty_like(a2a_send)
 
     if ctx.world_size > 1:
-        dist.all_to_all_single(a2a_recv, a2a_send)
+        exchange_rows(a2a_recv.flatten(0, 1), a2a_send.flatten(0, 1))
     else:
         a2a_recv.copy_(a2a_send)
     _sync(ctx.device)
@@ -170,7 +172,7 @@ def run_fabric_gate(
         barrier(ctx)
         t0 = time.monotonic()
         if ctx.world_size > 1:
-            dist.all_to_all_single(a2a_recv_bf16, a2a_send_bf16)
+            exchange_rows(a2a_recv_bf16.flatten(0, 1), a2a_send_bf16.flatten(0, 1))
         _sync(ctx.device)
         a2a_times.append(time.monotonic() - t0)
     a2a_bytes = a2a_send_bf16.numel() * a2a_send_bf16.element_size()

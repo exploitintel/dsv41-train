@@ -45,9 +45,13 @@ docker run -d \
   --env CUDA_CACHE_MAXSIZE=4294967296 \
   --env CUDA_CACHE_PATH=/cache/spark-ds41f/jit/nv-compute \
   --env CUDA_DEVICE_MAX_CONNECTIONS=32 \
+  --env DSV41_ENGRAM_ON_DISK="${DSV41_ENGRAM_ON_DISK:-0}" \
   --env DSV41_MODEL_NAME="$(basename "$MODEL_DIR")" \
+  --env DSV41_RING_EXCHANGE="${DSV41_RING_EXCHANGE:-0}" \
+  --env DSV41_SPILL_BOUNDARIES="${DSV41_SPILL_BOUNDARIES:-auto}" \
+  --env DSV41_SPILL_DIR="${DSV41_SPILL_DIR:-}" \
   --env DO_NOT_TRACK=1 \
-  --env GLOO_SOCKET_IFNAME=enp1s0f0np0 \
+  --env GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-enp1s0f0np0}" \
   --env HF_HOME=/cache/huggingface \
   --env HF_HUB_OFFLINE=1 \
   --env MALLOC_ARENA_MAX=2 \
@@ -56,7 +60,7 @@ docker run -d \
   --env NCCL_ALGO=Ring \
   --env NCCL_BUFFSIZE=4194304 \
   --env NCCL_COLLNET_ENABLE=0 \
-  --env NCCL_CROSS_NIC=0 \
+  --env NCCL_CROSS_NIC="${NCCL_CROSS_NIC:-0}" \
   --env NCCL_CUMEM_ENABLE=1 \
   --env NCCL_CUMEM_HOST_ENABLE=0 \
   --env NCCL_DEBUG=WARN \
@@ -65,11 +69,11 @@ docker run -d \
   --env NCCL_IB_ADDR_FAMILY=AF_INET \
   --env NCCL_IB_DISABLE=0 \
   --env NCCL_IB_GID_INDEX=3 \
-  --env NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 \
+  --env NCCL_IB_HCA="${NCCL_IB_HCA:-rocep1s0f0,roceP2p1s0f0}" \
   --env NCCL_IB_MERGE_NICS=0 \
   --env NCCL_IB_ROCE_VERSION_NUM=2 \
   --env NCCL_IB_SUBNET_AWARE_ROUTING=1 \
-  --env NCCL_IB_SUBNET_PREFIX_LEN=24 \
+  --env NCCL_IB_SUBNET_PREFIX_LEN="${NCCL_IB_SUBNET_PREFIX_LEN:-24}" \
   --env NCCL_IGNORE_CPU_AFFINITY=1 \
   --env NCCL_LL128_BUFFSIZE=262144 \
   --env NCCL_MAX_NCHANNELS=4 \
@@ -85,7 +89,7 @@ docker run -d \
   --env NCCL_RMA_DISABLE=1 \
   --env NCCL_RUNTIME_CONNECT=1 \
   --env NCCL_SHM_DISABLE=1 \
-  --env NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  --env NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-enp1s0f0np0}" \
   --env 'NCCL_THREAD_THRESHOLDS=-2 -2 -2 1 1 1' \
   --env OMP_NUM_THREADS=8 \
   --env PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,garbage_collection_threshold:0.6 \

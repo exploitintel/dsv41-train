@@ -315,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_smoke.add_argument("--render", action="store_true", help="Render every row via tinker-cookbook")
     p_smoke.set_defaults(func=_cmd_smoke_test)
 
-    p_g0 = sub.add_parser("gate0", help="Run Gate 0: 8-Spark NCCL fabric check + sharded checkpoint load")
+    p_g0 = sub.add_parser("gate0", help="Run Gate 0: NCCL fabric check + sharded checkpoint load")
     p_g0.add_argument("--model-dir", type=Path, required=True)
     p_g0.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     p_g0.add_argument("--skip-load", action="store_true", help="Run NCCL fabric check only")
@@ -341,7 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_g1.add_argument("--timeout-s", type=int, default=600)
     p_g1.set_defaults(func=_cmd_gate1)
 
-    p_g2 = sub.add_parser("gate2", help="Run Gate 2: segment and adaptive checkpointed vs uncheckpointed gradient parity")
+    p_g2 = sub.add_parser("gate2", help="Run Gate 2: segment, spilled, and adaptive checkpointed vs uncheckpointed gradient parity")
     p_g2.add_argument("--model-dir", type=Path, required=True)
     p_g2.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     p_g2.add_argument("--backend", choices=["torch_ref", "sm121"], default="sm121")
@@ -366,7 +366,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_g3.add_argument("--lora-alpha", type=float, default=64.0)
     p_g3.add_argument("--max-mem-gib", type=float, default=110.0)
     p_g3.add_argument("--allow-synthetic-engram", action="store_true")
-    p_g3.add_argument("--timeout-s", type=int, default=1800)
+    p_g3.add_argument("--timeout-s", type=int, default=3600)
     p_g3.set_defaults(func=_cmd_gate3)
 
     p_tr = sub.add_parser("train", help="Run distributed LoRA SFT training and export flat PEFT adapter")
@@ -408,7 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--allow-synthetic-engram", action="store_true")
     p_tr.add_argument("--wandb-project", default=None)
     p_tr.add_argument("--wandb-run-name", default=None)
-    p_tr.add_argument("--timeout-s", type=int, default=1800)
+    p_tr.add_argument("--timeout-s", type=int, default=3600)
     p_tr.set_defaults(func=_cmd_train)
 
     p_mg = sub.add_parser("merge", help="Merge a flat PEFT adapter onto a base checkpoint with MXFP8 requantization")

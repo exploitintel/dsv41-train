@@ -16,6 +16,7 @@ from ..kernels.moe_mxfp4_grouped import (
     triton_swiglu_weighted_fwd,
 )
 from ..quant import dequant_mxfp4_packed, dequant_mxfp4_packed_bf16, linear_quant_or_bf16, swiglu_clamped
+from .exchange import exchange_rows
 
 
 @lru_cache(maxsize=1)
@@ -506,9 +507,9 @@ def _get_ep_routed_experts_fn():
 
                         recv_x = torch.empty((total_recv, hidden), dtype=xd.dtype, device=device)
                         recv_ew = torch.empty((total_recv, 2), dtype=torch.int32, device=device)
-                        dist.all_to_all_single(recv_x, send_x, output_split_sizes=out_splits, input_split_sizes=in_splits)
+                        exchange_rows(recv_x, send_x, output_split_sizes=out_splits, input_split_sizes=in_splits)
                         del send_x
-                        dist.all_to_all_single(recv_ew, send_ew, output_split_sizes=out_splits, input_split_sizes=in_splits)
+                        exchange_rows(recv_ew, send_ew, output_split_sizes=out_splits, input_split_sizes=in_splits)
                         del send_ew
                         recv_e, recv_w = _unpack_ew_meta(recv_ew)
                         del recv_ew
@@ -528,7 +529,7 @@ def _get_ep_routed_experts_fn():
                         del recv_x, recv_e, recv_w
 
                         y_send_back = torch.empty(send_x_shape, dtype=send_x_dtype, device=device)
-                        dist.all_to_all_single(
+                        exchange_rows(
                             y_send_back,
                             y_recv.contiguous(),
                             output_split_sizes=in_splits,
@@ -544,9 +545,9 @@ def _get_ep_routed_experts_fn():
                             recv_x_w = torch.empty((w_recv, hidden), dtype=xd.dtype, device=device)
                             recv_ew_w = torch.empty((w_recv, 2), dtype=torch.int32, device=device)
 
-                            dist.all_to_all_single(recv_x_w, send_x_w, output_split_sizes=w_out, input_split_sizes=w_in)
+                            exchange_rows(recv_x_w, send_x_w, output_split_sizes=w_out, input_split_sizes=w_in)
                             del send_x_w
-                            dist.all_to_all_single(recv_ew_w, send_ew_w, output_split_sizes=w_out, input_split_sizes=w_in)
+                            exchange_rows(recv_ew_w, send_ew_w, output_split_sizes=w_out, input_split_sizes=w_in)
                             del send_ew_w
                             recv_e_w, recv_w_w = _unpack_ew_meta(recv_ew_w)
                             del recv_ew_w
@@ -566,7 +567,7 @@ def _get_ep_routed_experts_fn():
                             del recv_x_w, recv_e_w, recv_w_w
 
                             y_back_w = torch.empty((sum(w_in), hidden), dtype=xd.dtype, device=device)
-                            dist.all_to_all_single(
+                            exchange_rows(
                                 y_back_w,
                                 y_recv_w.contiguous(),
                                 output_split_sizes=w_in,
@@ -684,18 +685,18 @@ def _get_ep_routed_experts_fn():
                     send_x = x_c[tok_perm].contiguous()
                     send_x_shape, send_x_dtype = send_x.shape, send_x.dtype
                     recv_x = torch.empty((total_recv, hidden), dtype=xd.dtype, device=device)
-                    dist.all_to_all_single(recv_x, send_x, output_split_sizes=out_splits, input_split_sizes=in_splits)
+                    exchange_rows(recv_x, send_x, output_split_sizes=out_splits, input_split_sizes=in_splits)
                     del send_x
 
                     send_dy = dy_c[tok_perm].contiguous()
                     recv_dy = torch.empty((total_recv, hidden), dtype=gd.dtype, device=device)
-                    dist.all_to_all_single(recv_dy, send_dy, output_split_sizes=out_splits, input_split_sizes=in_splits)
+                    exchange_rows(recv_dy, send_dy, output_split_sizes=out_splits, input_split_sizes=in_splits)
                     del send_dy, tok_perm
 
                     send_ew = _pack_ew_meta(send_e, send_w)
                     del send_e, send_w
                     recv_ew = torch.empty((total_recv, 2), dtype=torch.int32, device=device)
-                    dist.all_to_all_single(recv_ew, send_ew, output_split_sizes=out_splits, input_split_sizes=in_splits)
+                    exchange_rows(recv_ew, send_ew, output_split_sizes=out_splits, input_split_sizes=in_splits)
                     del send_ew
                     recv_e, recv_w = _unpack_ew_meta(recv_ew)
                     del recv_ew
@@ -717,11 +718,11 @@ def _get_ep_routed_experts_fn():
 
                     dx_send_back = torch.empty(send_x_shape, dtype=send_x_dtype, device=device)
                     dw_send_back = torch.empty(send_w_shape, dtype=send_w_dtype, device=device)
-                    dist.all_to_all_single(
+                    exchange_rows(
                         dx_send_back, dx_recv.contiguous(),
                         output_split_sizes=in_splits, input_split_sizes=out_splits,
                     )
-                    dist.all_to_all_single(
+                    exchange_rows(
                         dw_send_back, dw_recv.contiguous(),
                         output_split_sizes=in_splits, input_split_sizes=out_splits,
                     )
@@ -735,17 +736,17 @@ def _get_ep_routed_experts_fn():
                         tok_w = tok_perm[wave_idx]
                         send_x_w = x_c[tok_w].contiguous()
                         recv_x_w = torch.empty((w_recv, hidden), dtype=xd.dtype, device=device)
-                        dist.all_to_all_single(recv_x_w, send_x_w, output_split_sizes=w_out, input_split_sizes=w_in)
+                        exchange_rows(recv_x_w, send_x_w, output_split_sizes=w_out, input_split_sizes=w_in)
                         del send_x_w
 
                         send_dy_w = dy_c[tok_w].contiguous()
                         recv_dy_w = torch.empty((w_recv, hidden), dtype=gd.dtype, device=device)
-                        dist.all_to_all_single(recv_dy_w, send_dy_w, output_split_sizes=w_out, input_split_sizes=w_in)
+                        exchange_rows(recv_dy_w, send_dy_w, output_split_sizes=w_out, input_split_sizes=w_in)
                         del send_dy_w, tok_w
 
                         send_ew_w = _pack_ew_meta(send_e[wave_idx], send_w[wave_idx])
                         recv_ew_w = torch.empty((w_recv, 2), dtype=torch.int32, device=device)
-                        dist.all_to_all_single(recv_ew_w, send_ew_w, output_split_sizes=w_out, input_split_sizes=w_in)
+                        exchange_rows(recv_ew_w, send_ew_w, output_split_sizes=w_out, input_split_sizes=w_in)
                         del send_ew_w
                         recv_e_w, recv_w_w = _unpack_ew_meta(recv_ew_w)
                         del recv_ew_w
@@ -767,11 +768,11 @@ def _get_ep_routed_experts_fn():
 
                         dx_back_w = torch.empty((w_send, hidden), dtype=xd.dtype, device=device)
                         dw_back_w = torch.empty((w_send,), dtype=send_w_dtype, device=device)
-                        dist.all_to_all_single(
+                        exchange_rows(
                             dx_back_w, dx_recv_w.contiguous(),
                             output_split_sizes=w_in, input_split_sizes=w_out,
                         )
-                        dist.all_to_all_single(
+                        exchange_rows(
                             dw_back_w, dw_recv_w.contiguous(),
                             output_split_sizes=w_in, input_split_sizes=w_out,
                         )
@@ -868,13 +869,28 @@ def shared_expert_forward(
     weights: dict[str, Any],
     cfg: DeepSeekV41Config,
     backend: str = "torch_ref",
+    chunk_tokens: int = 8_192,
 ) -> Any:
     """Differentiable replicated MXFP8 shared expert: w2(swiglu_clamped(w1(x), w3(x)))."""
+    import torch
+
     p = f"layers.{layer_id}.ffn.shared_experts"
-    gate = linear_quant_or_bf16(x_local, weights[f"{p}.w1.weight"], weights.get(f"{p}.w1.scale"), backend=backend)
-    up = linear_quant_or_bf16(x_local, weights[f"{p}.w3.weight"], weights.get(f"{p}.w3.scale"), backend=backend)
-    act = swiglu_clamped(gate, up, clamp_value=cfg.swiglu_limit)
-    return linear_quant_or_bf16(act, weights[f"{p}.w2.weight"], weights.get(f"{p}.w2.scale"), backend=backend)
+    w1, s1 = weights[f"{p}.w1.weight"], weights.get(f"{p}.w1.scale")
+    w3, s3 = weights[f"{p}.w3.weight"], weights.get(f"{p}.w3.scale")
+    w2, s2 = weights[f"{p}.w2.weight"], weights.get(f"{p}.w2.scale")
+
+    def _run_chunk(xc: Any) -> Any:
+        gate = linear_quant_or_bf16(xc, w1, s1, backend=backend)
+        up = linear_quant_or_bf16(xc, w3, s3, backend=backend)
+        act = swiglu_clamped(gate, up, clamp_value=cfg.swiglu_limit)
+        del gate, up
+        return linear_quant_or_bf16(act, w2, s2, backend=backend)
+
+    t_len = int(x_local.shape[0])
+    step = max(1, int(chunk_tokens))
+    if t_len <= step:
+        return _run_chunk(x_local)
+    return torch.cat([_run_chunk(xc) for xc in torch.split(x_local, step, dim=0)], dim=0)
 
 
 def moe_layer_forward(
@@ -925,8 +941,18 @@ def moe_layer_forward(
             known_valid=True,
             cached_out=cached_routed_out,
         )
-    y_shared = shared_expert_forward(x_local, layer_id=layer_id, weights=weights, cfg=cfg, backend=backend)
-    out = (y_routed.float() + y_shared.float()).to(x_local.dtype)
+    y_shared = shared_expert_forward(
+        x_local,
+        layer_id=layer_id,
+        weights=weights,
+        cfg=cfg,
+        backend=backend,
+        chunk_tokens=chunk_tokens,
+    )
+    if x_local.dtype == torch.bfloat16 and y_routed.dtype == torch.bfloat16 and y_shared.dtype == torch.bfloat16:
+        out = y_routed + y_shared
+    else:
+        out = (y_routed.float() + y_shared.float()).to(x_local.dtype)
     if return_routed:
         return out, y_routed
     return out

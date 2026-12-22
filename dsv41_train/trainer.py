@@ -493,7 +493,14 @@ def run_training(
         _write_progress(progress_path, progress_state)
 
     _publish_progress(phase="loading_weights")
-    loaded = load_rank_weights(model_dir, ctx.rank, ctx.world_size, cfg, device=ctx.device)
+    loaded = load_rank_weights(
+        model_dir,
+        ctx.rank,
+        ctx.world_size,
+        cfg,
+        device=ctx.device,
+        engram_on_disk=train_cfg.engram_on_disk,
+    )
     barrier(ctx)
     _publish_progress(
         phase="initializing",
@@ -763,6 +770,7 @@ def run_training(
                     checkpoint_segment_layers=train_cfg.checkpoint_segment_layers,
                     adaptive_checkpointing=train_cfg.adaptive_checkpointing,
                     loss_scale=loss_scale,
+                    spill_boundaries=train_cfg.spill_boundaries,
                 )
                 row_s = time.monotonic() - t_row
                 row_nll_val = float(mean_nll.item())
