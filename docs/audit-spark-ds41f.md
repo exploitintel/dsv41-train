@@ -68,7 +68,7 @@ shared-expert, indexer, compressor, or Engram weights are trained (`train_mlp=Fa
 - At `TP=8`: `2304 / 8 = 288` (**not a multiple of 64** - breaks `mxfp8_gemm` and TMA FP4 128-wide
   tiles)
 
-With **Expert Parallelism `EP=8`** across `spark-0001` to `0008`:
+With **Expert Parallelism `EP=8`** across an 8-node Spark cluster:
 - Every rank holds **48 of 384 experts** with full `I = 2304 = 18 * 128` and full `H = 5120 = 40 * 128`
   (zero tail tiles, full TMA FP4 alignment).
 - Every other model dimension divides evenly by 8:

@@ -1,9 +1,9 @@
 # dsv41-train
 
-Local 8-node NVIDIA DGX Spark LoRA SFT training suite for `DeepSeek-V4.1-Flash-1017`
-(GB10 `sm_121a`, dual-rail ConnectX-7 200GbE RoCE v2), designed as a drop-in local
-backend for long-context agent trace fine-tuning up to 256K context (`243,042`+
-tokens per example).
+Local 8-node NVIDIA DGX Spark LoRA SFT training suite for `DeepSeek-V4.1-Flash-1214`
+(backward-compatible with `1017`; GB10 `sm_121a`, dual-rail ConnectX-7 200GbE RoCE v2),
+designed as a drop-in local backend for long-context agent trace fine-tuning up to
+256K context (`243,042`+ tokens per example).
 
 ## Architecture
 
@@ -19,39 +19,61 @@ tokens per example).
 - **Loss weighting (`--loss-weighting {example,token}`, default `example`):**
   `example` gives every active sequence in a batch equal weight `1 / active_rows`
   (preventing short conversational rows from being starved by 200K-token traces).
-  `token` computes raw token-weighted NLL across the batch.
-- **SM121 kernels & 256K memory budget:**
-  - Lossless Triton `MXFP4 -> BF16` expert dequantization + single-sort
-    contiguous BF16 Tensor Core MoE (`w1`/`w3` reused in backward) with
-    synchronized receive-side skew subwaves,
-  - Sparse candidate-block BF16 indexer + contiguous-SWA Sparse MLA with cuBLAS
-    BF16-in/FP32-out (`out_dtype=torch.float32`) score/dp accumulation and exact
-    FP32 `D = sum(p * dp)` backward (avoiding BF16 `out` cancellation and
-    dropping `out` from `save_for_backward`),
-  - MXFP8 forward (`mxfp8_gemm` with GC-safe packed UE8M0 scale cache) +
-    BF16-in/FP32-out backward `dX`,
-  - 4-layer segment activation checkpointing with mid-layer residual reuse
-    (eliminating 30 redundant Attention forwards and 2 Engram `reduce_scatter`s
-    per microbatch), estimated peak `95.16 GiB/rank` under the `112 GiB` container
-    cap (`--memory=112g --memory-swap=112g`).
-- **Runtime images:**
-  - **Training (`spark-ds41f:1120`, verified Gates 0-4):** CUDA 13.5, PyTorch 2.16,
-    SM121 NCCL 2.30.7, SM121 TileLang 0.1.15, `deepseek-ai/TileKernels` v2.0.0,
-    native `vllm.models.deepseek_v4_1.tilelang.{engram_hash,gemm}`.
-  - **Serving (`spark-ds41f:1209`, verified live):** Canonical vLLM `main` +
-    `packages/spark_ds41`, Python 3.14.10, PyTorch 2.16, CUDA 13.5.37, TileLang
-    0.1.16, Triton 3.9.0, NCCL 2.32.3+cuda13.5. Merged adapters from `dsv41-train`
-    serve directly on `spark-ds41f:1209` with zero retraining. Training inside
-    `1209` passed 8-rank Gate 0 (`21.95 GB/s` AllReduce), and requires adding
-    dual-path fallback imports from `vllm.models.deepseek_v4_1.tilelang.{engram_hash,gemm}`
-    to `spark_ds41.tilelang.{engram_hash,gemm}` before running Gates 1-3 on `1209`.
-- **Verified Gate 4 reproduction:** Full 2-epoch / 140-step (`34.37M` tokens,
-  `33.97h`, `337.4 tok/s`, peak CUDA `106.70 GiB`, `0` non-finite/skipped steps)
-  8-Spark SFT run beat the hosted Tinker reference at every matched validation
-  checkpoint (`0.6940 -> 0.5795` best at step 130, `0.5809` final vs Tinker
-  `0.5880` at step 120), merged cleanly via `dsv41_train.cli merge` (`41` patched
-  shards, `121` tensors, `rel_delta 0.0023-0.0071`), and passed live `tp4-switched`
-  serving verification on `spark-ds41f:1209`.
+  `token` computes raw token-weighted NLL across the batch. Trailing exact-zero
+  `loss_weights` positions are causally trimmed before the forward pass.
+- **SM121 lossless kernels & 3-tier adaptive checkpointing (`<= 110 GiB` ceiling):**
+  - **Hybrid SM121 MXFP4 MoE & zero-copy slab packing (`65.314 GiB/rank`):**
+    packs 48 local experts per layer into contiguous `w13` + `w2` MXFP4 slabs in
+    place (`0.0 GiB` net reserved overhead), uses GPU-only `expert_offsets` +
+    coalesced 512-byte count/metadata collectives (`0` `.tolist()` host syncs),
+    dispatches `R <= 6,144` (`M_e <= 128`) through fused grouped Triton MXFP4
+    Tensor Core GEMMs (`2.22x - 3.24x` faster fwd, `1.59x - 2.44x` faster bwd),
+    and dispatches `R > 6,144` through single stacked-`w13` MXFP4 dequant +
+    cuBLAS Tensor Core GEMMs + NaN-preserving fused Triton SwiGLU (`1.31x` fwd,
+    `1.88x` bwd at `R = 49,152`).
+  - **Bit-exact Triton MXFP8 dequant (`6.19x`), 1-pass Triton RMSNorm `dx`, &
+    chunked 8-way grouped `wo_a` (`2.54x`):** replaces 8 serial per-head `wo_a`
+    calls with chunked `groups=8` `mxfp8_gemm` forward (`8,192`-row chunks,
+    bit-exact) + batched `bmm_f32` backward (`4,096`-row chunks, bounding `243K`
+    FP32 scratch to `0.50 GiB`).
+  - **Sync-free CSA2 Sparse MLA:** sparse candidate-block BF16 indexer +
+    contiguous-SWA Sparse MLA (`query_chunk=256`, `sparse_q_chunk=128` on SM121)
+    with cuBLAS BF16-in/FP32-out (`out_dtype=torch.float32`) score/dp
+    accumulation, exact FP32 `D = sum(p * dp)` backward, and zero inner-loop
+    CUDA `.any().item()` host syncs.
+  - **3-tier headroom-gated adaptive checkpointing (enabled by default; pass
+    `--no-adaptive-checkpointing` for fixed 4-layer segments):** enforces
+    `>= 8.0 GiB` safety headroom under `--available-gib` (default `112.0` GiB;
+    Gate 3 asserts post-step `peak_cuda_reserved_gib <= --max-mem-gib 110.0`):
+    - **Tier 1 (`T_local <= 8,192`, `seq_len <= 65,536`):** caches all 40 layers'
+      sublayer states + EP8 `y_routed` outputs (`1` routed-MoE forward/layer, zero
+      segment replay).
+    - **Tier 2 (`8,192 < T_local <= 20,480`, `seq_len <= 163,840`):** 4-layer
+      segment boundaries + all 40 `y_routed` tensors (`1` routed-MoE forward/layer).
+    - **Tier 3 (`T_local > 20,480`, up to `256K`):** 4-layer segment boundaries +
+      `y_routed` caching on the top 10 layers and active 4-layer replay window,
+      verified at `243,042` tokens (`104.67 - 105.20 GiB` peak CUDA reserved,
+      `0` swap) under `--memory=112g --memory-swap=112g`.
+- **Runtime image (`spark-ds41f:1214`, verified Gates 0-3 + paired SFT & serving):**
+  Canonical vLLM + `spark_ds41.tilelang.{engram_hash,gemm,norm,pdl}` (with
+  automatic fallback to legacy `vllm.models.deepseek_v4_1.tilelang` for
+  `spark-ds41f:1120`), Python 3.14, PyTorch 2.16, CUDA 13.5, TileLang 0.1.16+,
+  Triton 3.9.0, NCCL 2.32.3+cuda13.5. Merged adapters serve directly on
+  `spark-ds41f:1214` with zero retraining.
+- **Empirical performance & quality parity:**
+  - **8-Spark `1214` speedup & parity proof:** `1.43x - 2.23x` faster training
+    (`> 505 - 520 tok/s` vs `~355 tok/s` baseline) on `1.4K - 65K` traces,
+    `1.15x - 1.22x` faster on `89K - 243K` traces (`693.3s` vs `824.1s` on the
+    `243,042`-token Gate 3 stress step at `105.20 GiB` peak reserved and `0`
+    swap), `2.98x` faster Gate 1 validation (`14.87s` vs `44.38s`), dual-mode
+    Gate 2 gradient cosine `>= 0.99930` across all 242 LoRA tensors (`nll_diff = 0.0`),
+    and `0.013%` training NLL agreement (`0.840813` vs `0.840921`) on paired
+    8-Spark `cyber-v4` SFT runs.
+  - **Full 2-epoch Gate 4 end-to-end reproduction (`34.37M` tokens):** `140/140`
+    steps (`0` non-finite/skipped steps) beat the hosted Tinker reference at
+    every matched validation checkpoint (`0.6940 -> 0.5795` best at step 130 vs
+    Tinker `0.5880`), merged cleanly via `dsv41_train.cli merge` (`41` patched
+    shards, `121` tensors), and passed live `tp4` serving verification.
 
 ## Offline commands (no GPUs required)
 
@@ -62,40 +84,40 @@ python -m dsv41_train.cli plan --world-size 8 --seq-len 243042
 # Verify Tinker-format dataset SHA-256 provenance, counts, and memory plan
 python -m dsv41_train.cli smoke-test --data-dir /path/to/data --name my-dataset
 
-# Merge a flat PEFT adapter onto a base 1017 checkpoint (verified MXFP8 + BF16)
+# Merge a flat PEFT adapter onto a base 1214 checkpoint (verified MXFP8 + BF16)
 python -m dsv41_train.cli merge \
-  --base-dir /var/tmp/models/DeepSeek-V4.1-Flash-1017 \
+  --base-dir /var/tmp/models/DeepSeek-V4.1-Flash-1214 \
   --adapter-dir /runs/my-run/checkpoints/final \
-  --output-dir /var/tmp/models/DeepSeek-V4.1-Flash-1017-merged
+  --output-dir /var/tmp/models/DeepSeek-V4.1-Flash-1214-merged
 
-# Run full unit + 2-rank distributed Gloo test suite (59 tests)
+# Run full unit + 2-rank distributed Gloo test suite (65 tests)
 pytest -v
 ```
 
 ## 8-Spark cluster setup & commands (run from rank 0, serving stopped first)
 
 Copy `cluster.env.example` to `cluster.env` (gitignored) and set your 8 node LAN
-IPs, fabric node numbers (`NODE_NUM`), `MASTER_ADDR`, and `SSH_USER`. Always
-verify serving containers and bare-metal GPU processes are stopped and
-`MemAvailable >= 108 GiB` + dual-rail RoCE GID 3 on all 8 nodes first.
+IPs, fabric node numbers (`NODE_NUM`), `MASTER_ADDR`, `SSH_USER`, `IMAGE`, and
+`MODEL_DIR`. Always verify serving containers and bare-metal GPU processes are
+stopped and `MemAvailable >= 108 GiB` + dual-rail RoCE GID 3 on all 8 nodes first.
 
 ```bash
 # Cluster status
 scripts/train_8x.sh status
 
-# Gate 0: NCCL fabric health + direct byte-offset sharded 1017 load
+# Gate 0: NCCL fabric health + direct byte-offset sharded 1214 load
 scripts/train_8x.sh gate0
 
 # Gate 1: 40-layer forward NLL + zero-init LoRA bit-identity
 scripts/train_8x.sh gate1 --tokens-jsonl /runs/val.tokens.jsonl
 
-# Gate 2: segment-checkpointed vs uncheckpointed gradient parity
+# Gate 2: segment + adaptive checkpointed vs uncheckpointed gradient parity
 scripts/train_8x.sh gate2 --seq-len 1024
 
 # Gate 3: 243K-token full forward + backward + AdamW memory & fabric stress
 scripts/train_8x.sh gate3 --seq-len 243042
 
-# Production LoRA SFT run using pre-tokenized splits
+# Production LoRA SFT run using pre-tokenized splits (adaptive checkpointing default)
 scripts/train_8x.sh train \
   --output-dir /runs/my-run \
   --train-tokens-jsonl /runs/data/train.tokens.jsonl \
@@ -106,13 +128,14 @@ scripts/train_8x.sh train \
   --eval-every 10 --save-every 10 --backend sm121
 ```
 
-### Pre-tokenizing datasets inside `spark-ds41f:1120`
+### Pre-tokenizing datasets inside `spark-ds41f:1214`
 
-`spark-ds41f:1120` does not bundle `tinker_cookbook`. To convert chat JSONL into
+`spark-ds41f:1214` does not bundle `tinker_cookbook`. To convert chat JSONL into
 `--train-tokens-jsonl` / `--val-tokens-jsonl` with exact loss-token parity,
 render each row using
 `vllm.tokenizers.deepseek_v41_encoding.render_message(..., thinking_mode="thinking", drop_thinking=False)`
-inside `spark-ds41f:1120`. Each output line is `{"ids": [...], "loss_weights": [...]}`.
+inside `spark-ds41f:1214` (passing `--entrypoint python3`). Each output line is
+`{"ids": [...], "loss_weights": [...]}`.
 
 ### Resuming from a checkpoint
 
@@ -155,25 +178,32 @@ PYTHONPATH=$HOME/dsv41-train python3 -m dsv41_train.monitor \
 
 ## Repository layout
 
-- `dsv41_train/config.py`, `sharding.py`, `loader.py`, `fabric.py`: 1017 config,
-  EP/VP/Engram sharding contracts, direct byte-offset streaming safetensors
-  loader, and NCCL/Gloo process-group setup + Gate 0 fabric check.
+- `dsv41_train/config.py`, `sharding.py`, `loader.py`, `fabric.py`: model &
+  adaptive checkpoint config, EP/VP/Engram sharding contracts, direct byte-offset
+  streaming safetensors loader, and NCCL/Gloo process-group setup + Gate 0 fabric
+  check.
 - `dsv41_train/dataset.py`: Pre-tokenized JSONL loader and Tinker bundle
   provenance/SHA-256 validator.
-- `dsv41_train/quant.py`: `mm_f32`/`bmm_f32`, lossless Triton MXFP4->BF16 dequant,
-  `mxfp8_gemm` with GC-safe packed-scale cache, and `_LinearQuantOrBF16Fn`.
-- `dsv41_train/ops/`: `attention.py` (CSA2 Sparse MLA + SWA halo + sparse indexer),
-  `moe.py` (EP=8 `sqrtsoftplus` router + single-sort BF16 TC MoE + skew subwaves),
-  `mhc.py` (4-stream lagged mHC + 20-iter Sinkhorn), `engram.py` (native 1017
-  hash + sharded lookup + gate), `rope.py` (YaRN/plain RoPE).
-- `dsv41_train/kernels/`: `sparse_mla_bwd.py`, `moe_mxfp4_bwd.py`.
+- `dsv41_train/quant.py`: `spark-ds41f:1214` TileLang bridge, `mm_f32`/`bmm_f32`,
+  lossless Triton MXFP4->BF16 and bit-exact Triton MXFP8->BF16 dequant, 1-pass
+  Triton RMSNorm backward `dx`, `mxfp8_gemm` with GC-safe packed-scale cache,
+  `_LinearQuantOrBF16Fn`, and chunked 8-way `_LinearGroupedQuantOrBF16Fn`.
+- `dsv41_train/ops/`: `attention.py` (CSA2 Sparse MLA + SWA halo + sync-free
+  sparse indexer + grouped `wo_a`), `moe.py` (EP=8 `sqrtsoftplus` router +
+  coalesced metadata collectives + hybrid Triton/cuBLAS MXFP4 MoE + `y_routed`
+  reuse), `mhc.py` (4-stream lagged mHC + 20-iter Sinkhorn), `engram.py` (native
+  `1214`/`1120` hash + sharded lookup + gate), `rope.py` (YaRN/plain RoPE).
+- `dsv41_train/kernels/`: `moe_mxfp4_grouped.py` (zero-copy expert slab packer,
+  GPU `expert_offsets`, fused grouped Triton MXFP4 GEMMs, fused Triton SwiGLU),
+  `moe_mxfp4_bwd.py`, `sparse_mla_bwd.py`.
 - `dsv41_train/model.py`: 40-layer `DeepSeekV41Model`, `LoRAAdapter` (FP32 params,
-  FP64 global grad norm, rank-0 broadcast), SP+VP chunked CE, and 4-layer segment
-  checkpointing.
+  FP64 global grad norm, rank-0 broadcast), SP+VP chunked CE, and 3-tier
+  headroom-gated adaptive / 4-layer segment checkpointing.
 - `dsv41_train/trainer.py`, `peft_io.py`, `gate1.py`, `gate2.py`, `gate3.py`,
-  `cli.py`: SFT loop, atomic `progress.json` and `metrics.jsonl` telemetry, flat
-  PEFT export, verified MXFP8/BF16 merge (`cli merge`), resumable checkpoints,
-  and Gates 0-3 verification runners.
+  `cli.py`: SFT loop (with causal trailing zero-loss trimming), atomic
+  `progress.json` and `metrics.jsonl` telemetry, flat PEFT export, verified
+  MXFP8/BF16 merge (`cli merge`), resumable checkpoints, and Gates 0-3
+  verification runners.
 - `dsv41_train/monitor.py`: Live web telemetry server and dashboard UI.
 - `scripts/train_8x.sh`, `scripts/launch-rank.sh`: 8-Spark orchestrator (SSH
   ControlMaster, bounded probe timeouts, retryable unreachable polls, parallel
@@ -181,9 +211,9 @@ PYTHONPATH=$HOME/dsv41-train python3 -m dsv41_train.monitor \
 
 ## Docs
 
-- `docs/handoff.md`: Current verified state, next workstreams, `spark-ds41f:1209`
-  migration notes, and operational recipes for picking up the project.
-- `docs/architecture-spec.md`: End-to-end distributed layout, memory plan,
-  checkpoint/telemetry contracts, and Gates 0-4 verification spec.
-- `docs/audit-spark-ds41f.md`: Verified audit of `spark-ds41f`, `TileKernels`
-  v2.0.0, and `DeepSeek-V4.1-Flash-1017`.
+- `docs/handoff.md`: Current verified `1214` state, empirical speedup/parity
+  summary, operational training/merge/serve recipe, and remaining optional
+  workstreams.
+- `docs/architecture-spec.md`: End-to-end distributed layout, 3-tier memory
+  plan, checkpoint/telemetry contracts, and Gates 0-4 verification spec.
+- `docs/audit-spark-ds41f.md`: Initial hardware and runtime audit reference.

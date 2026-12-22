@@ -2,9 +2,9 @@
 
 ## 1. Goal and non-goals
 
-**Goal:** Provide a stable, auditable local LoRA SFT training suite for `DeepSeek-V4.1-Flash-1017`
-on 8x NVIDIA DGX Spark (GB10 `sm_121a`, 200GbE RoCE v2 switch) that replaces hosted Tinker
-(`train_tinker.py`) workflows locally.
+**Goal:** Provide a stable, auditable local LoRA SFT training suite for `DeepSeek-V4.1-Flash-1214`
+(backward-compatible with `1017`) on 8x NVIDIA DGX Spark (GB10 `sm_121a`, 200GbE RoCE v2 switch)
+that replaces hosted Tinker (`train_tinker.py`) workflows locally.
 
 **Non-goals (v1):**
 - No RL / GRPO / live rollout engine (pure masked next-token LoRA SFT).
@@ -15,13 +15,14 @@ on 8x NVIDIA DGX Spark (GB10 `sm_121a`, 200GbE RoCE v2 switch) that replaces hos
 ## 2. Input and output contract (drop-in for `tinker-ai-skill`)
 
 ### Inputs
-- `--model-dir /var/tmp/models/DeepSeek-V4.1-Flash-1017` (staged on all 8 nodes `spark-0001` to
-  `0008`, verified 83/83 files).
-- **Pre-tokenized JSONL (production path inside `spark-ds41f:1120`):**
+- `--model-dir /var/tmp/models/DeepSeek-V4.1-Flash-1214` (staged on all 8 configured cluster
+  nodes, verified 83/83 files).
+- **Pre-tokenized JSONL (production path inside `spark-ds41f:1214`):**
   `--train-tokens-jsonl` and `--val-tokens-jsonl` (`{"ids": [...], "loss_weights": [...]}` per
-  line), rendered with `spark-ds41f:1120`'s native `vllm.tokenizers.deepseek_v41_encoding.render_message`
+  line), rendered with `spark-ds41f:1214`'s native `vllm.tokenizers.deepseek_v41_encoding.render_message`
   (`thinking_mode="thinking"`, `drop_thinking=False`) and verified against `<name>.report.json`
-  loss-token counts.
+  loss-token counts. Trailing exact-zero `loss_weights` positions are causally trimmed before the
+  forward pass.
 - **Tinker bundle path (when `tinker_cookbook` is installed):**
   `--data-dir` + `--name` reading `<name>.train.jsonl`, `<name>.val.jsonl`, and
   `<name>.report.json`, verifying `files_sha256` and rendering provenance before loading weights.
@@ -83,21 +84,32 @@ All paths below live under `--output-dir` (`/runs/<run>/` inside the container,
     across all 4 sources). Every layer `0..39` runs a 127-token left-neighbor SWA halo exchange
     so all 40 `attn.wkv` LoRAs receive exact SWA `dKV`.
   - On `sm121` CUDA, Sparse MLA forward and backward (`ops/attention.py`, `kernels/sparse_mla_bwd.py`)
-    use contiguous SWA slices and cuBLAS BF16-in/FP32-out (`mm_f32`/`bmm_f32`,
-    `out_dtype=torch.float32`) so `Q @ K^T`, `dO @ V^T`, and `dp - D` keep full FP32 Tensor Core
-    accumulation with zero 7-bit BF16 truncation.
-  - Indexer uses sparse candidate-block BF16 scoring and vectorized `_deterministic_topk`.
-- **MoE & MXFP8 Linear Kernels (`quant.py`, `ops/moe.py`, `kernels/moe_mxfp4_bwd.py`):**
-  - Routed experts unpack one expert at a time via lossless Triton `dequant_mxfp4_packed_bf16`
-    into BF16 Tensor Core GEMMs, reusing `w1`/`w3` in backward with single-sort contiguous token
-    grouping and `moe_chunk_tokens = 8192`.
-  - MXFP8 dense/attention linears run `mxfp8_gemm` forward (with GC-safe packed UE8M0 scale cache
-    and zeroed decode-tile tails) and BF16-in/FP32-out single-weight GEMM backward `dX` (avoiding
-    3-bit E4M3 gradient quantization).
+    use contiguous SWA slices (`query_chunk=256`, `sparse_q_chunk=128`), cuBLAS BF16-in/FP32-out
+    (`mm_f32`/`bmm_f32`, `out_dtype=torch.float32`), zero inner-loop CUDA `.any().item()` host
+    syncs, and chunked 8-way grouped `wo_a` (`mxfp8_gemm` `groups=8` forward + `4,096`-row chunked
+    `bmm_f32` backward) so `Q @ K^T`, `dO @ V^T`, and `dp - D` keep full FP32 Tensor Core
+    accumulation with bounded `0.50 GiB` scratch at `243K`.
+  - Indexer uses sparse candidate-block BF16 scoring with monotonic host `max_k_end` bounds and
+    vectorized `_deterministic_topk`.
+- **MoE & MXFP8 Linear Kernels (`quant.py`, `ops/moe.py`, `kernels/moe_mxfp4_grouped.py`, `kernels/moe_mxfp4_bwd.py`):**
+  - The 48 local routed experts per layer are packed in place into contiguous `w13` + `w2` MXFP4
+    slabs with per-layer `torch.cuda.empty_cache()` (`65.314 GiB` flat `memory_reserved()`).
+    `R <= 6,144` (`M_e <= 128`) dispatches through fused grouped Triton MXFP4 Tensor Core GEMMs
+    with GPU-only `expert_offsets`; `R > 6,144` dispatches through single stacked-`w13` MXFP4
+    dequant + cuBLAS Tensor Core GEMMs + NaN-preserving fused Triton SwiGLU.
+  - MXFP8 dense/attention linears run `mxfp8_gemm` forward (with GC-safe packed UE8M0 scale cache)
+    and bit-exact fused Triton `dequant_mxfp8_block32_bf16` + BF16-in/FP32-out GEMM backward `dX`
+    (plus 1-pass Triton RMSNorm `dx`).
+- **3-Tier Headroom-Gated Adaptive Checkpointing (`model.py`, enabled by default; `--no-adaptive-checkpointing` selects fixed segments):**
+  - Enforces `>= 8.0 GiB` headroom below `--available-gib` (`112.0` GiB default; Gate 3 asserts
+    post-step `peak_cuda_reserved_gib <= --max-mem-gib 110.0`): Tier 1 (`T_local <= 8,192`)
+    caches all 40 layers' sublayer states + `y_routed`; Tier 2 (`8,192 < T_local <= 20,480`) caches
+    4-layer boundaries + all 40 `y_routed`; Tier 3 (`T_local > 20,480`) caches 4-layer boundaries +
+    top-10 and active 4-layer replay `y_routed` with mutable `entry_box`/`grad_box` lifetime clearing.
 - **Engram (`EP=8` global row-sharded along dim 0):** `ceil(table_rows / 8)` rows per Spark
   (`23.6 GiB/rank` across layers 1 and 14), hashed on full unsharded `input_ids` via native
-  `vllm.models.deepseek_v4_1.tilelang.engram_hash` before SP slicing, loaded via direct byte-offset
-  slices with `POSIX_FADV_DONTNEED`.
+  `spark_ds41.tilelang.engram_hash` (fallback `vllm.models.deepseek_v4_1.tilelang.engram_hash`)
+  before SP slicing, loaded via direct byte-offset slices with `POSIX_FADV_DONTNEED`.
 - **Vocab Parallel (`VP=8`) `head.weight`:** `16,160` vocab rows per Spark (`0.15 GiB`), chunked
   4K-token CE with `all_reduce` of `(max, sum_exp, target_logit)` per chunk.
 
@@ -126,7 +138,7 @@ peak CUDA via `torch.cuda.max_memory_reserved()` and host headroom via `/proc/me
 - `scripts/train_8x.sh` runs on rank 0 and manages the 8 configured cluster nodes (`cluster.env`):
   - Enforces clean preflight: no competing GPU containers or bare-metal GPU processes, dual-rail
     RoCE v2 GID 3 on both NICs, `MemAvailable >= 108 GiB` after cache drop, and unified `CACHE_DIR`
-    (`$HOME/dsv41-vllm/cache`).
+    (`$HOME/dsv41-train-cache-1214`).
   - Uses SSH `ControlMaster=auto` with `ServerAliveInterval=5` / `ServerAliveCountMax=2` and
     bounded `timeout -k 5` deadlines on probes and post-run log fetches, retries up to 5
     consecutive transient `unreachable` polls before aborting (while aborting immediately on real
@@ -139,23 +151,23 @@ peak CUDA via `torch.cuda.max_memory_reserved()` and host headroom via `/proc/me
 ## 5. Verification gates (status)
 
 1. **Gate 0 - Fabric & loader (VERIFIED PASS):**
-   - On `spark-ds41f:1120`: 8-Spark NCCL 2.30.7 RoCE v2 `all_reduce` `22.8-23.1 GB/s`,
-     `all_to_all` `16.9-21.1 GB/s`; 96,085 tensors sharded at `65.314 GiB/rank`, `49.4-50.0 GiB`
-     free, `cgroup_swap_bytes = 0`.
-   - On `spark-ds41f:1209` (`--skip-load`): 8-Spark NCCL `2.32.3+cuda13.5` `all_reduce`
-     `21.95 GB/s`, `all_to_all` `16.5-20.4 GB/s` (Python `3.14.10`, PyTorch `2.16`, TileLang
-     `0.1.16`, Triton `3.9.0`). Note: `1209` moved `vllm.models.deepseek_v4_1.tilelang.{engram_hash,gemm}`
-     into `spark_ds41.tilelang.{engram_hash,gemm}`; add a dual-path import shim before running
-     Gates 1-3 directly inside `spark-ds41f:1209`.
-2. **Gate 1 - Forward parity (VERIFIED PASS):** 40-layer SM121 forward on real 1017-tokenized
-   sequences with `zero_lora_max_diff = 0.0` bit-exact across 8/8 ranks; Step-0 validation across
-   all 31 `cyber-v3-ds` rows matched Tinker `test/nll` (`0.6940` vs `0.6954`, `-0.0014` nats).
+   - On `spark-ds41f:1214`: 8-Spark NCCL `2.32.3+cuda13.5` RoCE v2 `all_reduce` `~23.2 GB/s`,
+     `all_to_all` `~19.6 GB/s`; 96,085 tensors sharded and packed in place at `65.314 GiB/rank`
+     flat `memory_reserved()`, `cgroup_swap_bytes = 0`.
+2. **Gate 1 - Forward parity (VERIFIED PASS):** 40-layer SM121 forward on real tokenized sequences
+   with `zero_lora_max_diff = 0.0` bit-exact across 8/8 ranks; on `spark-ds41f:1214` (`val_bench_8`),
+   `mean_nll = 0.421135` vs `0.420017` baseline (`|Delta| = 0.001118 < 0.005`) in `14.87s` vs
+   `44.38s` (`2.98x` faster).
 3. **Gate 2 - Gradient parity (VERIFIED PASS):** 8/8 ranks across all 242 LoRA tensors at
-   `seq_len=1024`, `sm121`: `nll_diff = 0.0`, `min_cosine = 0.999049 - 0.999520`, `failures = []`.
-4. **Gate 3 - 256K memory & fabric stress (VERIFIED PASS):** 8/8 ranks at `seq_len=243,042`,
-   `sm121`: `peak_cuda_reserved = 101.14 - 103.15 GiB`, `cgroup_swap_bytes = 0`,
-   `pswpout_delta = 0`; confirmed in live training Step 4 (`240,369`-token row, `104.01 GiB` peak
-   CUDA, `pswpout = 0`, `cgroup_swap = 0`).
+   `seq_len=1024`, `sm121`, dual-mode (`segment` + `adaptive` vs uncheckpointed autograd):
+   `nll_diff = 0.0`, `min_cosine = 0.999304 - 0.999465`, `max_rel_l2 = 0.023991`, `failures = []`.
+4. **Gate 3 - 256K memory & fabric stress (VERIFIED PASS):** 8/8 ranks on `spark-ds41f:1214` at
+   `seq_len=243,042`, `sm121`: `peak_cuda_alloc_gib = 101.482`,
+   `peak_cuda_reserved_gib = 104.674 - 105.201` (`<= 110.0 GiB`), `cgroup_swap_bytes = 0`,
+   `pswpin_delta = 0`, `pswpout_delta = 0`, `693.3s` (`350.5 tok/s`, `1.19x` faster than the
+   `824.1s` baseline). Paired 2-step `cyber-v4` 8-Spark benchmark verified `1.43x - 2.23x` speedup
+   (`> 505 - 520 tok/s`) on `1.4K - 61K` rows and `0.013%` training NLL parity (`0.840813` vs
+   `0.840921`).
 5. **Gate 4 - End-to-end reproduction (VERIFIED PASS):** Full 2-epoch / 140-step long-context SFT
    run (`556/556` rows, `34,366,778` total tokens / `10,194,498` loss tokens, `33.97h` wall clock,
    `337.4 tok/s` avg, `0` non-finite/skipped steps, peak CUDA `106.70 GiB` max / `106.65 GiB`

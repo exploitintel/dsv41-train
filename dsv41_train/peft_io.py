@@ -476,10 +476,25 @@ def merge_peft_adapter(
     return report
 
 
+def infer_base_model_name(
+    model_dir: str | Path | None,
+    default: str = "DeepSeek-V4.1-Flash-1214",
+) -> str:
+    """Resolve human-readable base checkpoint name, handling container `/model` bind mounts."""
+    env_name = os.environ.get("DSV41_MODEL_NAME", "").strip()
+    if env_name:
+        return env_name
+    if model_dir is not None:
+        name = Path(model_dir).resolve().name
+        if name and name not in {"model", "models", "checkpoint"}:
+            return name
+    return default
+
+
 def build_peft_adapter_config(
     lora: LoRAAdapter,
     *,
-    base_model_name: str = "DeepSeek-V4.1-Flash-1017",
+    base_model_name: str = "DeepSeek-V4.1-Flash-1214",
 ) -> dict[str, Any]:
     """Build PEFT `adapter_config.json` matching `merge_ds1017_v3.py` and Tinker export."""
     target_modules: list[str] = []
@@ -507,7 +522,7 @@ def export_peft_adapter(
     out_dir: str | Path,
     *,
     rank: int = 0,
-    base_model_name: str = "DeepSeek-V4.1-Flash-1017",
+    base_model_name: str = "DeepSeek-V4.1-Flash-1214",
     metadata: dict[str, str] | None = None,
 ) -> Path:
     """Export flat PEFT adapter (`adapter_config.json` + `adapter_model.safetensors`).
@@ -547,7 +562,7 @@ def save_training_checkpoint(
     train_cfg: TrainConfig,
     rank: int,
     world_size: int,
-    base_model_name: str = "DeepSeek-V4.1-Flash-1017",
+    base_model_name: str = "DeepSeek-V4.1-Flash-1214",
     generation: str | None = None,
     applied_updates: int | None = None,
     warmup_steps: int | None = None,

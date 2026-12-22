@@ -14,7 +14,20 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..quant import dequant_mxfp4_packed, dequant_mxfp4_packed_bf16, swiglu_clamped_backward_tensors
+from ..quant import (
+    dequant_mxfp4_packed,
+    dequant_mxfp4_packed_bf16,
+    mm_f32,
+    swiglu_clamped_backward_tensors,
+)
+from .moe_mxfp4_grouped import (
+    GROUPED_TRITON_MAX_ROWS,
+    build_expert_offsets,
+    get_packed_layer_experts,
+    grouped_mxfp4_nn,
+    grouped_mxfp4_nt,
+    triton_swiglu_weighted_bwd,
+)
 
 
 def local_mxfp4_experts_backward(
@@ -29,6 +42,7 @@ def local_mxfp4_experts_backward(
     weights: dict[str, Any],
     swiglu_limit: float,
     backend: str = "torch_ref",
+    known_valid: bool = False,
 ) -> tuple[Any, Any]:
     """Compute `(dx_routed [R, H], droute_weights [R])` for local MXFP4 routed experts.
 
@@ -46,30 +60,129 @@ def local_mxfp4_experts_backward(
             torch.zeros((0,), dtype=torch.float32, device=routed_x.device),
         )
 
-    valid_mask = (local_expert_ids >= 0) & (local_expert_ids < experts_per_rank)
-    all_valid = bool(valid_mask.all().item())
-    if all_valid:
+    if known_valid:
+        all_valid = True
         valid_e = local_expert_ids
-        order = torch.argsort(valid_e, stable=True)
-        scatter_idx = order
+        scatter_idx = torch.argsort(valid_e, stable=True)
     else:
-        valid_pos = valid_mask.nonzero(as_tuple=False).squeeze(-1)
-        if valid_pos.numel() == 0:
-            return (
-                torch.zeros_like(routed_x),
-                torch.zeros((r_count,), dtype=torch.float32, device=routed_x.device),
+        valid_mask = (local_expert_ids >= 0) & (local_expert_ids < experts_per_rank)
+        all_valid = bool(valid_mask.all().item())
+        if all_valid:
+            valid_e = local_expert_ids
+            scatter_idx = torch.argsort(valid_e, stable=True)
+        else:
+            valid_pos = valid_mask.nonzero(as_tuple=False).squeeze(-1)
+            if valid_pos.numel() == 0:
+                return (
+                    torch.zeros_like(routed_x),
+                    torch.zeros((r_count,), dtype=torch.float32, device=routed_x.device),
+                )
+            valid_e = local_expert_ids[valid_pos]
+            local_order = torch.argsort(valid_e, stable=True)
+            scatter_idx = valid_pos[local_order]
+
+    use_bf16_tc = backend == "sm121" and routed_x.is_cuda
+    packed = (
+        get_packed_layer_experts(
+            weights, layer_id, expert_start=expert_start, experts_per_rank=experts_per_rank
+        )
+        if use_bf16_tc
+        else None
+    )
+    if (
+        packed is not None
+        and (packed[0].shape[2] * 2) % 64 == 0
+        and (packed[2].shape[2] * 2) % 64 == 0
+    ):
+        w13_u8, w13_sc, w2_u8, w2_sc = packed
+        if r_count <= GROUPED_TRITON_MAX_ROWS:
+            offs = build_expert_offsets(valid_e, experts_per_rank)
+            x_sorted = routed_x[scatter_idx].contiguous()
+            dy_sorted = grad_y[scatter_idx].contiguous()
+            w_sorted = route_weights[scatter_idx].contiguous()
+
+            gate_up = grouped_mxfp4_nt(x_sorted, w13_u8, w13_sc, offs, out_dtype=torch.bfloat16)
+            dact = grouped_mxfp4_nn(dy_sorted, w2_u8, w2_sc, offs, out_dtype=torch.float32)
+            del dy_sorted
+
+            dgate_up, dw_sorted = triton_swiglu_weighted_bwd(
+                gate_up, dact, w_sorted, clamp_value=swiglu_limit
             )
-        valid_e = local_expert_ids[valid_pos]
-        local_order = torch.argsort(valid_e, stable=True)
-        scatter_idx = valid_pos[local_order]
+            del gate_up, dact, w_sorted
+
+            if routed_x.dtype in (torch.bfloat16, torch.float32):
+                grouped_mxfp4_nn(dgate_up, w13_u8, w13_sc, offs, out_dtype=routed_x.dtype, out=x_sorted)
+            else:
+                dx_f32 = grouped_mxfp4_nn(dgate_up, w13_u8, w13_sc, offs, out_dtype=torch.float32)
+                x_sorted.copy_(dx_f32.to(routed_x.dtype))
+                del dx_f32
+            del dgate_up
+
+            dx_out = torch.empty_like(routed_x) if all_valid else torch.zeros_like(routed_x)
+            dw_out = (
+                torch.empty((r_count,), dtype=torch.float32, device=routed_x.device)
+                if all_valid
+                else torch.zeros((r_count,), dtype=torch.float32, device=routed_x.device)
+            )
+            dx_out[scatter_idx] = x_sorted
+            dw_out[scatter_idx] = dw_sorted
+            del x_sorted, dw_sorted
+            return dx_out, dw_out
+
+        # Large-batch compute-bound regime (r_count > 6,144): single packed-w13 dequant + cuBLAS mm_f32
+        # + fused Triton SwiGLU backward + single fused dgate_up @ w13 cuBLAS mm_f32.
+        counts = torch.bincount(valid_e, minlength=experts_per_rank).tolist()
+        x_sorted = routed_x[scatter_idx].to(torch.bfloat16).contiguous()
+        dy_sorted = grad_y[scatter_idx].to(torch.bfloat16).contiguous()
+        w_sorted = route_weights[scatter_idx].contiguous()
+        dw_sorted = torch.empty((scatter_idx.numel(),), dtype=torch.float32, device=routed_x.device)
+        offset = 0
+        for local_e in range(experts_per_rank):
+            cnt = counts[local_e]
+            if cnt == 0:
+                continue
+            end = offset + cnt
+            x_e = x_sorted[offset:end]
+            dy_e = dy_sorted[offset:end]
+            w_e = w_sorted[offset:end]
+
+            w13_bf16 = dequant_mxfp4_packed_bf16(w13_u8[local_e], w13_sc[local_e])
+            gu_e = F.linear(x_e, w13_bf16)
+
+            w2_bf16 = dequant_mxfp4_packed_bf16(w2_u8[local_e], w2_sc[local_e])
+            dact_e = mm_f32(dy_e, w2_bf16)
+            del w2_bf16
+
+            dgu_e, dw_e = triton_swiglu_weighted_bwd(
+                gu_e, dact_e, w_e, clamp_value=swiglu_limit
+            )
+            del gu_e, dact_e
+
+            dx_e = mm_f32(dgu_e, w13_bf16)
+            del w13_bf16, dgu_e
+
+            x_sorted[offset:end] = dx_e.to(torch.bfloat16)
+            dw_sorted[offset:end] = dw_e
+            del dx_e, dw_e
+            offset = end
+
+        del dy_sorted, w_sorted
+        dx_out = torch.empty_like(routed_x) if all_valid else torch.zeros_like(routed_x)
+        dw_out = (
+            torch.empty((r_count,), dtype=torch.float32, device=routed_x.device)
+            if all_valid
+            else torch.zeros((r_count,), dtype=torch.float32, device=routed_x.device)
+        )
+        dx_out[scatter_idx] = x_sorted.to(routed_x.dtype)
+        dw_out[scatter_idx] = dw_sorted
+        del x_sorted, dw_sorted
+        return dx_out, dw_out
 
     counts = torch.bincount(valid_e, minlength=experts_per_rank).tolist()
     x_sorted = routed_x[scatter_idx].contiguous()
     dy_sorted = grad_y[scatter_idx].contiguous()
     w_sorted = route_weights[scatter_idx].contiguous()
     dw_sorted = torch.empty((scatter_idx.numel(),), dtype=torch.float32, device=routed_x.device)
-
-    use_bf16_tc = backend == "sm121" and routed_x.is_cuda
     prefix = f"layers.{layer_id}.ffn.experts"
     offset = 0
 

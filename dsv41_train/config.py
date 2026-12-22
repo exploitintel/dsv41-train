@@ -166,6 +166,7 @@ class TrainConfig:
     weight_decay: float = 0.0
     seed: int = 0
     checkpoint_segment_layers: int = 4
+    adaptive_checkpointing: bool = True
     ce_chunk_tokens: int = 4_096
     moe_chunk_tokens: int = 8_192
     # Matches proven --memory=112g container cap on 123.18 GiB DGX Sparks (launch-vllm-tp6.sh).

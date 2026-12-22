@@ -121,7 +121,7 @@ def sparse_mla_backward_chunked(
         if has_idx and kv_idx_work is not None and topk_indices is not None:
             idx_c = topk_indices[start:end]  # [B, K]
             idx_valid = idx_c >= 0
-            if bool(idx_valid.any().item()):
+            if q.is_cuda or bool(idx_valid.any().item()):
                 use_idx_chunk = True
                 idx_clamped = idx_c.clamp(min=0)
                 idx_kv = kv_idx_work[idx_clamped]  # [B, K, D]

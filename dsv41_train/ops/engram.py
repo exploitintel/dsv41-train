@@ -45,9 +45,15 @@ def _get_engram_gate_fn():
         @staticmethod
         def forward(ctx, hidden_states, kv, q_weight, k_weight, eps: float, clamp_value: float, token_mask, backend: str):
             t, hc_mult, hidden_size = hidden_states.shape
+            use_tk_gate = False
             if backend == "sm121" and hidden_states.is_cuda:
-                from tile_kernels.modeling.engram.engram_gate import engram_gate
+                try:
+                    from tile_kernels.modeling.engram.engram_gate import engram_gate
 
+                    use_tk_gate = True
+                except ImportError:
+                    use_tk_gate = False
+            if use_tk_gate:
                 image_mask = None if token_mask is None else (~token_mask.to(torch.bool)).contiguous()
                 out = engram_gate(
                     hidden_states.detach().to(torch.bfloat16).contiguous(),
@@ -281,15 +287,19 @@ def lookup_sharded_engram_rows(
 
 
 def _import_engram_hash_module() -> Any:
-    """Import native DeepSeek-V4.1 Engram hash module from spark-ds41f vLLM or b12x."""
-    try:
-        from vllm.models.deepseek_v4_1.tilelang import engram_hash as mod
+    """Import native DeepSeek-V4.1 Engram hash module from spark-ds41f (1120 or 1209/1214) or b12x."""
+    import importlib
 
-        return mod
-    except ImportError:
-        from b12x.sequence import engram as mod
-
-        return mod
+    for mod_path in (
+        "spark_ds41.tilelang.engram_hash",
+        "vllm.models.deepseek_v4_1.tilelang.engram_hash",
+        "b12x.sequence.engram",
+    ):
+        try:
+            return importlib.import_module(mod_path)
+        except ImportError:
+            continue
+    raise ImportError("Unable to import native DeepSeek-V4.1 engram_hash module")
 
 
 @lru_cache(maxsize=4)

@@ -24,6 +24,7 @@ def run_gate3(
     model_dir: str | Path,
     seq_len: int = 243_042,
     checkpoint_segment_layers: int = 4,
+    adaptive_checkpointing: bool = True,
     backend: str = "sm121",
     lora_rank: int = 32,
     lora_alpha: float = 64.0,
@@ -85,7 +86,10 @@ def run_gate3(
     t0 = time.monotonic()
     lora.zero_grad()
     mean_nll, _nll_sum, w_sum = model.forward_backward_loss(
-        ids, lw, checkpoint_segment_layers=checkpoint_segment_layers
+        ids,
+        lw,
+        checkpoint_segment_layers=checkpoint_segment_layers,
+        adaptive_checkpointing=adaptive_checkpointing,
     )
     lora.sync_grads(ctx.world_size)
 
@@ -148,6 +152,7 @@ def run_gate3(
         "seq_len": seq_len,
         "loss_tokens": w_sum,
         "checkpoint_segment_layers": checkpoint_segment_layers,
+        "adaptive_checkpointing": adaptive_checkpointing,
         "mean_nll": round(nll_val, 6),
         "grad_norm": round(global_norm, 6),
         "stepped": stepped,

@@ -44,10 +44,10 @@ WORLD_SIZE=${WORLD_SIZE:-8}
 MASTER_ADDR=${MASTER_ADDR:-10.30.0.${NODE_NUM[0]}}
 MASTER_PORT=${MASTER_PORT:-29500}
 NAME=${NAME:-dsv41-train}
-IMAGE=${IMAGE:-spark-ds41f:1120}
-MODEL_DIR=${MODEL_DIR:-/var/tmp/models/DeepSeek-V4.1-Flash-1017}
+IMAGE=${IMAGE:-spark-ds41f:1214}
+MODEL_DIR=${MODEL_DIR:-/var/tmp/models/DeepSeek-V4.1-Flash-1214}
 RUNS_DIR=${RUNS_DIR:-$HOME/dsv41-train-runs}
-CACHE_DIR=${CACHE_DIR:-$HOME/dsv41-vllm/cache}
+CACHE_DIR=${CACHE_DIR:-$HOME/dsv41-train-cache-1214}
 SSH_CTL="/tmp/dsv41-ssh-%r@%h:%p"
 SSH_OPTS="-n -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ControlMaster=auto -o ControlPersist=120 -o ControlPath=$SSH_CTL"
 POLL_INTERVAL_S=${POLL_INTERVAL_S:-6}

@@ -36,6 +36,7 @@ def run_gate2(
     model_dir: str | Path,
     seq_len: int = 128,
     checkpoint_segment_layers: int = 4,
+    adaptive_checkpointing: bool = True,
     backend: str = "torch_ref",
     lora_rank: int = 32,
     lora_alpha: float = 64.0,
@@ -114,79 +115,93 @@ def run_gate2(
     }
     del model_ref, lora_ref
 
-    # 2. Segment-checkpointed backward
-    lora_ckpt = _make_nonzero_lora()
-    model_ckpt = DeepSeekV41Model(
-        cfg,
-        loaded.tensors,
-        rank=ctx.rank,
-        world_size=ctx.world_size,
-        lora=lora_ckpt,
-        backend=backend,
-        model_dir=model_dir,
-        allow_synthetic_engram=allow_synthetic_engram,
-    )
-    nll_ckpt, _, _ = model_ckpt.forward_backward_loss(
-        ids, lw, checkpoint_segment_layers=checkpoint_segment_layers
-    )
-    lora_ckpt.sync_grads(ctx.world_size)
-
-    barrier(ctx)
-    elapsed = time.monotonic() - t0
-
+    # 2. Checkpointed backward parity:
+    # Always verify 4-layer segment checkpointing (`adaptive_checkpointing=False`); when
+    # `adaptive_checkpointing=True`, ALSO verify adaptive full-layer caching against the same reference!
+    modes_to_check = [False, True] if adaptive_checkpointing else [False]
     failures: list[str] = []
     worst_cos = 1.0
     worst_diff = 0.0
     worst_rel_l2 = 0.0
     checked_tensors = 0
-
     nll_ref_f = float(nll_ref.detach().item())
-    nll_ckpt_f = float(nll_ckpt.item())
-    if not (math.isfinite(nll_ref_f) and math.isfinite(nll_ckpt_f)):
-        nll_diff = float("nan")
-        failures.append(f"non-finite loss: ckpt={nll_ckpt_f!r}, ref={nll_ref_f!r}")
-    else:
-        nll_diff = abs(nll_ckpt_f - nll_ref_f)
-        if nll_diff > 1e-4:
-            failures.append(f"loss mismatch ckpt={nll_ckpt_f:.6f} vs ref={nll_ref_f:.6f}")
+    nll_ckpt_f = float("nan")
+    nll_diff = 0.0
 
-    for ckpt_key, pair in lora_ckpt.pairs.items():
-        ref_a, ref_b = ref_grads[ckpt_key]
-        for suffix, got_g, ref_g in (("lora_A", pair.lora_a.grad, ref_a), ("lora_B", pair.lora_b.grad, ref_b)):
-            checked_tensors += 1
-            if got_g is None:
-                failures.append(f"{ckpt_key}.{suffix} grad is None")
-                continue
-            if ref_g is None:
-                failures.append(f"{ckpt_key}.{suffix} ref grad is None")
-                continue
-            gf = got_g.detach().float().cpu()
-            rf = ref_g.detach().float().cpu()
-            if not torch.isfinite(rf).all():
-                failures.append(f"{ckpt_key}.{suffix} ref grad has non-finite values")
-                continue
-            if not torch.isfinite(gf).all():
-                failures.append(f"{ckpt_key}.{suffix} has non-finite grad")
-                continue
-            cos, max_d = _grad_metrics(gf, rf)
-            ref_norm = float(rf.norm().item())
-            diff_norm = float((gf - rf).norm().item())
-            rel_l2 = diff_norm / ref_norm if ref_norm > 1e-6 else (0.0 if diff_norm == 0.0 else float("inf"))
-            if math.isfinite(cos):
-                worst_cos = min(worst_cos, cos)
-            if math.isfinite(max_d):
-                worst_diff = max(worst_diff, max_d)
-            if ref_norm > 1e-6 and math.isfinite(rel_l2):
-                worst_rel_l2 = max(worst_rel_l2, rel_l2)
-            if not math.isfinite(cos) or cos < min_cosine:
-                failures.append(f"{ckpt_key}.{suffix} cosine {cos:.6f} < {min_cosine}")
-            if ref_norm > 1e-6:
-                if not math.isfinite(rel_l2) or rel_l2 > max_rel_l2:
-                    failures.append(f"{ckpt_key}.{suffix} rel_l2 {rel_l2:.6f} > {max_rel_l2}")
-            elif not math.isfinite(max_d) or max_d > 1e-4:
-                failures.append(f"{ckpt_key}.{suffix} small-ref max_abs_diff {max_d:.6f} > 1e-4")
+    for mode_adaptive in modes_to_check:
+        mode_tag = "adaptive" if mode_adaptive else "segment"
+        lora_ckpt = _make_nonzero_lora()
+        model_ckpt = DeepSeekV41Model(
+            cfg,
+            loaded.tensors,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
+            lora=lora_ckpt,
+            backend=backend,
+            model_dir=model_dir,
+            allow_synthetic_engram=allow_synthetic_engram,
+        )
+        nll_ckpt, _, _ = model_ckpt.forward_backward_loss(
+            ids,
+            lw,
+            checkpoint_segment_layers=checkpoint_segment_layers,
+            adaptive_checkpointing=mode_adaptive,
+        )
+        lora_ckpt.sync_grads(ctx.world_size)
 
-    del model_ckpt, lora_ckpt, loaded
+        cur_nll = float(nll_ckpt.item())
+        nll_ckpt_f = cur_nll
+        if not (math.isfinite(nll_ref_f) and math.isfinite(cur_nll)):
+            nll_diff = float("nan")
+            failures.append(f"[{mode_tag}] non-finite loss: ckpt={cur_nll!r}, ref={nll_ref_f!r}")
+        else:
+            cur_diff = abs(cur_nll - nll_ref_f)
+            nll_diff = max(nll_diff, cur_diff) if math.isfinite(nll_diff) else cur_diff
+            if cur_diff > 1e-4:
+                failures.append(f"[{mode_tag}] loss mismatch ckpt={cur_nll:.6f} vs ref={nll_ref_f:.6f}")
+
+        mode_checked = 0
+        for ckpt_key, pair in lora_ckpt.pairs.items():
+            ref_a, ref_b = ref_grads[ckpt_key]
+            for suffix, got_g, ref_g in (("lora_A", pair.lora_a.grad, ref_a), ("lora_B", pair.lora_b.grad, ref_b)):
+                mode_checked += 1
+                if got_g is None:
+                    failures.append(f"[{mode_tag}] {ckpt_key}.{suffix} grad is None")
+                    continue
+                if ref_g is None:
+                    failures.append(f"[{mode_tag}] {ckpt_key}.{suffix} ref grad is None")
+                    continue
+                gf = got_g.detach().float().cpu()
+                rf = ref_g.detach().float().cpu()
+                if not torch.isfinite(rf).all():
+                    failures.append(f"[{mode_tag}] {ckpt_key}.{suffix} ref grad has non-finite values")
+                    continue
+                if not torch.isfinite(gf).all():
+                    failures.append(f"[{mode_tag}] {ckpt_key}.{suffix} has non-finite grad")
+                    continue
+                cos, max_d = _grad_metrics(gf, rf)
+                ref_norm = float(rf.norm().item())
+                diff_norm = float((gf - rf).norm().item())
+                rel_l2 = diff_norm / ref_norm if ref_norm > 1e-6 else (0.0 if diff_norm == 0.0 else float("inf"))
+                if math.isfinite(cos):
+                    worst_cos = min(worst_cos, cos)
+                if math.isfinite(max_d):
+                    worst_diff = max(worst_diff, max_d)
+                if ref_norm > 1e-6 and math.isfinite(rel_l2):
+                    worst_rel_l2 = max(worst_rel_l2, rel_l2)
+                if not math.isfinite(cos) or cos < min_cosine:
+                    failures.append(f"[{mode_tag}] {ckpt_key}.{suffix} cosine {cos:.6f} < {min_cosine}")
+                if ref_norm > 1e-6:
+                    if not math.isfinite(rel_l2) or rel_l2 > max_rel_l2:
+                        failures.append(f"[{mode_tag}] {ckpt_key}.{suffix} rel_l2 {rel_l2:.6f} > {max_rel_l2}")
+                elif not math.isfinite(max_d) or max_d > 1e-4:
+                    failures.append(f"[{mode_tag}] {ckpt_key}.{suffix} small-ref max_abs_diff {max_d:.6f} > 1e-4")
+        checked_tensors = mode_checked
+        del model_ckpt, lora_ckpt
+
+    barrier(ctx)
+    elapsed = time.monotonic() - t0
+    del loaded
     return {
         "gate": "gate2",
         "rank": ctx.rank,
@@ -194,6 +209,7 @@ def run_gate2(
         "backend": backend,
         "seq_len": seq_len,
         "checkpoint_segment_layers": checkpoint_segment_layers,
+        "adaptive_checkpointing": adaptive_checkpointing,
         "checked_lora_tensors": checked_tensors,
         "nll_ref": round(nll_ref_f, 6) if math.isfinite(nll_ref_f) else None,
         "nll_ckpt": round(nll_ckpt_f, 6) if math.isfinite(nll_ckpt_f) else None,

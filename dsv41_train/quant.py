@@ -181,27 +181,14 @@ def _try_triton_dequant_mxfp4_bf16(weight_i8: Any, scale_u8: Any) -> Any | None:
             mask = offs < total_elems
             packed = tl.load(w_ptr + (offs // 2), mask=mask, other=0).to(tl.int32)
             nib = tl.where((offs & 1) == 1, (packed >> 4) & 0xF, packed & 0xF)
-            sign = tl.where((nib & 8) != 0, -1.0, 1.0)
+            sign_bit = (nib & 8) << 12
             mag = nib & 7
-            val = tl.where(
-                mag == 0, 0.0,
-                tl.where(
-                    mag == 1, 0.5,
-                    tl.where(
-                        mag == 2, 1.0,
-                        tl.where(
-                            mag == 3, 1.5,
-                            tl.where(
-                                mag == 4, 2.0,
-                                tl.where(
-                                    mag == 5, 3.0,
-                                    tl.where(mag == 6, 4.0, 6.0),
-                                ),
-                            ),
-                        ),
-                    ),
-                ),
-            ) * sign
+            u16 = tl.where(
+                mag == 0,
+                sign_bit,
+                sign_bit | ((126 + (mag >> 1)) << 7) | (tl.where(mag > 1, mag & 1, 0) << 6),
+            ).to(tl.uint16)
+            val = u16.to(tl.bfloat16, bitcast=True).to(tl.float32)
             exp_u8 = tl.load(s_ptr + (offs // 32), mask=mask, other=127).to(tl.int32)
             bits = tl.where(exp_u8 == 0, 0x00400000, exp_u8 << 23)
             bits = tl.where(exp_u8 == 255, 0x7FC00000, bits)
@@ -228,6 +215,138 @@ def dequant_mxfp4_packed_bf16(weight_i8: Any, scale_u8: Any) -> Any:
     return dequant_mxfp4_packed(weight_i8, scale_u8).to(torch.bfloat16)
 
 
+def _try_triton_dequant_mxfp8_bf16(weight_fp8: Any, scale_u8: Any) -> Any | None:
+    """Fused Triton 32x32 block MXFP8->BF16 dequantization (zero FP32 DRAM temporaries, bit-exact)."""
+    if not (weight_fp8.is_cuda and scale_u8.is_cuda and weight_fp8.device == scale_u8.device):
+        return None
+    try:
+        import torch
+        import triton
+        import triton.language as tl
+    except ImportError:
+        return None
+    if torch.cuda.get_device_capability(weight_fp8.device) < (8, 9):
+        return None
+
+    if weight_fp8.ndim != 2 or scale_u8.ndim != 2:
+        raise ValueError(
+            f"expected 2D MXFP8 weight and scale, got {tuple(weight_fp8.shape)} and {tuple(scale_u8.shape)}"
+        )
+    rows, cols = weight_fp8.shape
+    sr, sc = scale_u8.shape
+    exp_sr = math.ceil(rows / 32)
+    exp_sc = math.ceil(cols / 32)
+    if (sr, sc) != (exp_sr, exp_sc):
+        raise ValueError(
+            f"MXFP8 weight shape {tuple(weight_fp8.shape)} expects 32x32 block scale "
+            f"{(exp_sr, exp_sc)}, got {tuple(scale_u8.shape)}"
+        )
+    if rows == 0 or cols == 0:
+        return torch.empty((rows, cols), dtype=torch.bfloat16, device=weight_fp8.device)
+
+    kernel = getattr(_try_triton_dequant_mxfp8_bf16, "_kernel", None)
+    if kernel is None:
+
+        @triton.jit
+        def _dequant_mxfp8_bf16_kernel(w_ptr, s_ptr, out_ptr, rows, cols, sc):
+            pid = tl.program_id(0).to(tl.int64)
+            br = pid // sc
+            bc = pid % sc
+            exp_u8 = tl.load(s_ptr + pid).to(tl.int32)
+            bits = tl.where(exp_u8 == 0, 0x00400000, exp_u8 << 23)
+            bits = tl.where(exp_u8 == 255, 0x7FC00000, bits)
+            scale = bits.to(tl.float32, bitcast=True)
+
+            r_offs = br * 32 + tl.arange(0, 32)[:, None].to(tl.int64)
+            c_offs = bc * 32 + tl.arange(0, 32)[None, :].to(tl.int64)
+            mask = (r_offs < rows) & (c_offs < cols)
+            idx = r_offs * cols + c_offs
+            w_f32 = tl.load(w_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+            tl.store(out_ptr + idx, (w_f32 * scale).to(tl.bfloat16), mask=mask)
+
+        _try_triton_dequant_mxfp8_bf16._kernel = _dequant_mxfp8_bf16_kernel
+        kernel = _dequant_mxfp8_bf16_kernel
+
+    w_c = weight_fp8.contiguous()
+    s_c = scale_u8.view(torch.uint8).contiguous()
+    out = torch.empty((rows, cols), dtype=torch.bfloat16, device=w_c.device)
+    kernel[(sr * sc,)](w_c, s_c, out, rows, cols, sc, num_warps=4)
+    return out
+
+
+def dequant_mxfp8_block32_bf16(weight_fp8: Any, scale_u8: Any) -> Any:
+    """Dequantize 2D MXFP8 weight with 32x32 UE8M0 scales directly to BF16 (bit-exact)."""
+    import torch
+
+    out = _try_triton_dequant_mxfp8_bf16(weight_fp8, scale_u8)
+    if out is not None:
+        return out
+    return dequant_mxfp8_block32(weight_fp8, scale_u8).to(torch.bfloat16)
+
+
+def _try_triton_rmsnorm_bwd_dx(grad_out: Any, x: Any, weight: Any, eps: float) -> Any | None:
+    """Fused 1-pass Triton RMSNorm dX backward (7x less DRAM traffic than eager FP32 ops)."""
+    if not (x.is_cuda and grad_out.is_cuda and weight.is_cuda):
+        return None
+    if (
+        x.ndim < 1
+        or weight.ndim != 1
+        or tuple(grad_out.shape) != tuple(x.shape)
+        or x.device != grad_out.device
+        or x.device != weight.device
+    ):
+        return None
+    hidden = x.shape[-1]
+    if hidden <= 0 or hidden > 8192 or weight.shape[0] != hidden:
+        return None
+    try:
+        import torch
+        import triton
+        import triton.language as tl
+    except ImportError:
+        return None
+
+    supported = (torch.bfloat16, torch.float32, torch.float16)
+    if x.dtype not in supported or grad_out.dtype not in supported or weight.dtype not in supported:
+        return None
+
+    kernel = getattr(_try_triton_rmsnorm_bwd_dx, "_kernel", None)
+    if kernel is None:
+
+        @triton.jit
+        def _rmsnorm_bwd_dx_kernel(g_ptr, x_ptr, w_ptr, dx_ptr, hidden, eps, BLOCK_H: tl.constexpr):
+            row = tl.program_id(0).to(tl.int64)
+            cols = tl.arange(0, BLOCK_H)
+            mask = cols < hidden
+            base = row * hidden + cols
+            xf = tl.load(x_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            gf = tl.load(g_ptr + base, mask=mask, other=0.0).to(tl.float32)
+            wf = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+
+            mean_sq = tl.sum(xf * xf, axis=0) / hidden
+            rstd = tl.rsqrt(mean_sq + eps)
+            gw = gf * wf
+            dot = tl.sum(gw * xf, axis=0) / hidden
+            dx = rstd * (gw - xf * (rstd * rstd) * dot)
+            tl.store(dx_ptr + base, dx, mask=mask)
+
+        _try_triton_rmsnorm_bwd_dx._kernel = _rmsnorm_bwd_dx_kernel
+        kernel = _rmsnorm_bwd_dx_kernel
+
+    orig_shape = x.shape
+    x2d = x.detach().reshape(-1, hidden).contiguous()
+    rows = x2d.shape[0]
+    if rows == 0:
+        return torch.empty_like(x)
+    g2d = grad_out.detach().reshape(rows, hidden).contiguous()
+    w_c = weight.detach().contiguous()
+    dx2d = torch.empty((rows, hidden), dtype=x.dtype, device=x.device)
+    block_h = max(32, triton.next_power_of_2(hidden))
+    num_warps = 8 if block_h >= 2048 else 4
+    kernel[(rows,)](g2d, x2d, w_c, dx2d, hidden, float(eps), BLOCK_H=block_h, num_warps=num_warps)
+    return dx2d.view(orig_shape)
+
+
 @lru_cache(maxsize=1)
 def _get_rmsnorm_fn():
     import torch
@@ -244,14 +363,25 @@ def _get_rmsnorm_fn():
                 and hidden <= 8192
             )
             rstd_saved = None
+            norm_fwd = None
             if use_tk:
-                import tile_kernels
+                try:
+                    from spark_ds41.tilelang.norm import norm_forward as norm_fwd
+                except ImportError:
+                    try:
+                        import tile_kernels
 
+                        norm_fwd = tile_kernels.quant.norm_forward
+                    except ImportError:
+                        norm_fwd = None
+                        use_tk = False
+
+            if use_tk and norm_fwd is not None:
                 shape = x.shape
                 x2d = x.detach().reshape(-1, hidden).contiguous()
                 w_c = weight.detach().to(x2d.dtype).contiguous()
                 out = torch.empty_like(x2d)
-                ret = tile_kernels.quant.norm_forward(x2d, w_c, eps, out=out)
+                ret = norm_fwd(x2d, w_c, eps, out=out)
                 if isinstance(ret, tuple) and len(ret) >= 2:
                     rstd_saved = ret[1]
                 out = out.view(shape)
@@ -273,15 +403,23 @@ def _get_rmsnorm_fn():
 
             hidden = x.shape[-1]
             if ctx.use_tk and rstd_saved is not None and x.is_cuda:
-                import tile_kernels
+                try:
+                    import tile_kernels
+                except ImportError:
+                    tile_kernels = None
 
-                if hasattr(tile_kernels.quant, "norm_backward"):
+                if tile_kernels is not None and hasattr(tile_kernels.quant, "norm_backward"):
                     shape = x.shape
                     x2d = x.detach().reshape(-1, hidden).contiguous()
                     g2d = grad_out.detach().to(x2d.dtype).reshape(-1, hidden).contiguous()
                     w_c = weight.detach().to(x2d.dtype).contiguous()
                     dx, _ = tile_kernels.quant.norm_backward(g2d, x2d, w_c, rstd_saved)
                     return dx.view(shape), None, None, None
+
+            if x.is_cuda:
+                dx_triton = _try_triton_rmsnorm_bwd_dx(grad_out, x, weight, ctx.eps)
+                if dx_triton is not None:
+                    return dx_triton, None, None, None
 
             xf = x.detach().float()
             wf = weight.detach().float()
@@ -395,19 +533,49 @@ def swiglu_clamped(
     return _get_swiglu_clamped_fn().apply(gate, up, row_weights, clamp_value)
 
 
+def _import_sm121_mxfp8_ops():
+    try:
+        from spark_ds41.tilelang.pdl import per_token_cast
+    except ImportError:
+        import tile_kernels
+
+        per_token_cast = tile_kernels.quant.per_token_cast
+
+    try:
+        from spark_ds41.tilelang.gemm import (
+            DECODE_ROWS,
+            SF_BLOCK,
+            default_config,
+            mxfp8_gemm,
+            pack_scale_words,
+            scale_words,
+        )
+    except ImportError:
+        from vllm.models.deepseek_v4_1.tilelang.gemm import (
+            DECODE_ROWS,
+            SF_BLOCK,
+            default_config,
+            mxfp8_gemm,
+            pack_scale_words,
+            scale_words,
+        )
+    return per_token_cast, DECODE_ROWS, SF_BLOCK, default_config, mxfp8_gemm, pack_scale_words, scale_words
+
+
 def _sm121_mxfp8_linear(x: Any, weight_fp8: Any, scale_u8: Any) -> Any:
     """Invoke spark-ds41f's SM121 TileLang block-32 MXFP8 GEMM when available."""
-    import tile_kernels
     import torch
     import torch.nn.functional as F
-    from vllm.models.deepseek_v4_1.tilelang.gemm import (
+
+    (
+        per_token_cast,
         DECODE_ROWS,
         SF_BLOCK,
         default_config,
         mxfp8_gemm,
         pack_scale_words,
         scale_words,
-    )
+    ) = _import_sm121_mxfp8_ops()
 
     orig_shape = x.shape
     x2d = x.reshape(-1, orig_shape[-1]).to(torch.bfloat16).contiguous()
@@ -429,7 +597,7 @@ def _sm121_mxfp8_linear(x: Any, weight_fp8: Any, scale_u8: Any) -> Any:
     if tile_rows > rows:
         x_q[rows:].zero_()
         x_sf[rows:].zero_()
-    tile_kernels.quant.per_token_cast(
+    per_token_cast(
         x2d,
         "e4m3",
         SF_BLOCK,
@@ -502,7 +670,7 @@ def _get_linear_quant_fn():
                 elif ctx.backend == "sm121" and g_det.is_cuda:
                     # Keep upstream gradients dY in BF16 and accumulate directly to FP32 via cuBLAS
                     # BF16-in/FP32-out GEMM (avoiding both 3-bit E4M3 and 7-bit BF16 output rounding).
-                    w_bf16 = dequant_mxfp8_block32(weight.detach(), scale.detach()).to(torch.bfloat16)
+                    w_bf16 = dequant_mxfp8_block32_bf16(weight.detach(), scale.detach())
                     g_bf16_2d = g_det.to(torch.bfloat16).reshape(-1, g_det.shape[-1])
                     dx_base = mm_f32(g_bf16_2d, w_bf16).view(*g_det.shape[:-1], w_bf16.shape[1])
                     del w_bf16, g_bf16_2d
@@ -558,3 +726,200 @@ def linear_quant_or_bf16(
     return _get_linear_quant_fn().apply(
         x, lora_a, lora_b, weight, scale, float(lora_scaling), backend
     )
+
+
+def _sm121_mxfp8_grouped_linear(x_grouped: Any, weight_fp8: Any, scale_u8: Any, groups: int) -> Any:
+    """Invoke SM121 TileLang grouped MXFP8 GEMM (`groups=o_groups`) in 2 launches (`per_token_cast` + `mxfp8_gemm`)."""
+    import torch
+
+    (
+        per_token_cast,
+        DECODE_ROWS,
+        SF_BLOCK,
+        default_config,
+        mxfp8_gemm,
+        pack_scale_words,
+        scale_words,
+    ) = _import_sm121_mxfp8_ops()
+
+    lead_shape = x_grouped.shape[:-2]
+    k_per_group = x_grouped.shape[-1]
+    total_n = weight_fp8.shape[0]
+    n_per_group = total_n // groups
+    total_k = groups * k_per_group
+
+    rows = int(x_grouped.numel() // max(1, total_k)) if x_grouped.numel() > 0 else 0
+    if rows == 0:
+        return x_grouped.new_empty((*lead_shape, total_n), dtype=torch.bfloat16)
+
+    if (
+        k_per_group % 128 != 0
+        or n_per_group % 32 != 0
+        or scale_u8.shape != (total_n // 32, k_per_group // 32)
+    ):
+        w_f32 = dequant_mxfp8_block32(weight_fp8, scale_u8).view(groups, n_per_group, k_per_group)
+        xg_f32 = x_grouped.reshape(rows, groups, k_per_group).permute(1, 0, 2).float().contiguous()
+        out_g = torch.bmm(xg_f32, w_f32.transpose(1, 2))
+        return out_g.permute(1, 0, 2).contiguous().view(*lead_shape, total_n).to(torch.bfloat16)
+
+    w_c = weight_fp8.contiguous()
+    w_sf_words = _get_or_pack_scale_words(scale_u8, pack_scale_words)
+    out = torch.empty((rows, total_n), dtype=torch.bfloat16, device=x_grouped.device)
+    x_rows = x_grouped.reshape(rows, total_k)
+    row_chunk = 8_192
+
+    for r0 in range(0, rows, row_chunk):
+        r1 = min(rows, r0 + row_chunk)
+        c_rows = r1 - r0
+        cfg = default_config(c_rows, k_per_group)
+        try:
+            kernel = mxfp8_gemm(
+                n_per_group,
+                k_per_group,
+                **cfg,
+                groups=groups,
+                padded_rows=(c_rows <= DECODE_ROWS),
+            )
+        except TypeError:
+            parts = []
+            xg_3d = x_grouped.reshape(rows, groups, k_per_group)
+            for g in range(groups):
+                gr0, gr1 = g * n_per_group, (g + 1) * n_per_group
+                parts.append(
+                    _sm121_mxfp8_linear(
+                        xg_3d[:, g, :],
+                        weight_fp8[gr0:gr1],
+                        scale_u8[gr0 // 32 : gr1 // 32],
+                    )
+                )
+            return torch.cat(parts, dim=-1).view(*lead_shape, total_n)
+
+        x2d_c = x_rows[r0:r1].to(torch.bfloat16).contiguous()
+        tile_rows = DECODE_ROWS if c_rows <= DECODE_ROWS else c_rows
+        x_q = torch.empty((tile_rows, total_k), dtype=torch.float8_e4m3fn, device=x_grouped.device)
+        x_sf = torch.empty((tile_rows, 4 * scale_words(total_k)), dtype=torch.uint8, device=x_grouped.device)
+        if tile_rows > c_rows:
+            x_q[c_rows:].zero_()
+            x_sf[c_rows:].zero_()
+        per_token_cast(
+            x2d_c,
+            "e4m3",
+            SF_BLOCK,
+            round_sf=True,
+            use_packed_ue8m0=True,
+            out=(x_q[:c_rows], x_sf[:c_rows]),
+        )
+        del x2d_c
+        kernel(x_q, w_c, x_sf.view(torch.uint32), w_sf_words, out[r0:r1])
+        del x_q, x_sf
+
+    return out.view(*lead_shape, total_n)
+
+
+@lru_cache(maxsize=1)
+def _get_linear_grouped_quant_fn():
+    import torch
+
+    class _LinearGroupedQuantOrBF16Fn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x_grouped, weight, scale, groups: int, backend: str):
+            xd = x_grouped.detach()
+            if groups < 1 or xd.ndim < 2 or xd.shape[-2] != groups:
+                raise ValueError(
+                    f"expected x_grouped with shape [..., groups={groups}, K_g], got {tuple(xd.shape)}"
+                )
+            k_per_group = xd.shape[-1]
+            if weight.ndim != 2 or weight.shape[0] % groups != 0 or weight.shape[1] != k_per_group:
+                raise ValueError(
+                    f"expected 2D grouped weight [groups*N_g, {k_per_group}], got {tuple(weight.shape)} for groups={groups}"
+                )
+            lead_shape = xd.shape[:-2]
+            total_n = weight.shape[0]
+            n_per_group = total_n // groups
+            rows = int(xd.numel() // max(1, groups * k_per_group)) if xd.numel() > 0 else 0
+
+            if scale is None:
+                xg = xd.to(weight.dtype).reshape(rows, groups, k_per_group).permute(1, 0, 2).contiguous()
+                w3d = weight.detach().view(groups, n_per_group, k_per_group)
+                out = torch.bmm(xg, w3d.transpose(1, 2)).permute(1, 0, 2).contiguous().view(*lead_shape, total_n)
+            elif backend == "sm121" and xd.is_cuda:
+                out = _sm121_mxfp8_grouped_linear(xd, weight.detach(), scale.detach(), groups)
+            else:
+                w_f32 = dequant_mxfp8_block32(weight.detach(), scale.detach()).view(
+                    groups, n_per_group, k_per_group
+                )
+                xg = xd.float().reshape(rows, groups, k_per_group).permute(1, 0, 2).contiguous()
+                out = (
+                    torch.bmm(xg, w_f32.transpose(1, 2))
+                    .permute(1, 0, 2)
+                    .contiguous()
+                    .view(*lead_shape, total_n)
+                    .to(torch.bfloat16)
+                )
+                del w_f32
+
+            ctx.save_for_backward(weight, scale)
+            ctx.groups = groups
+            ctx.backend = backend
+            ctx.x_shape = tuple(x_grouped.shape)
+            ctx.x_dtype = x_grouped.dtype
+            return out
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            if not ctx.needs_input_grad[0]:
+                return None, None, None, None, None
+            weight, scale = ctx.saved_tensors
+            groups = ctx.groups
+            x_shape = ctx.x_shape
+            k_per_group = x_shape[-1]
+            total_n = weight.shape[0]
+            n_per_group = total_n // groups
+            g_det = grad_out.detach()
+            rows = int(g_det.numel() // max(1, total_n)) if g_det.numel() > 0 else 0
+            if rows == 0:
+                return g_det.new_empty(x_shape, dtype=ctx.x_dtype), None, None, None, None
+
+            g_reshaped = g_det.reshape(rows, groups, n_per_group)
+            grad_x_3d = torch.empty((rows, groups, k_per_group), dtype=ctx.x_dtype, device=g_det.device)
+            row_chunk = 4_096
+            if scale is None:
+                w_3d = weight.detach().float().view(groups, n_per_group, k_per_group)
+                for r0 in range(0, rows, row_chunk):
+                    r1 = min(rows, r0 + row_chunk)
+                    gc = g_reshaped[r0:r1].permute(1, 0, 2).float().contiguous()
+                    grad_x_3d[r0:r1] = torch.bmm(gc, w_3d).permute(1, 0, 2).to(ctx.x_dtype)
+            elif ctx.backend == "sm121" and g_det.is_cuda:
+                w_bf16 = dequant_mxfp8_block32_bf16(weight.detach(), scale.detach()).view(
+                    groups, n_per_group, k_per_group
+                )
+                for r0 in range(0, rows, row_chunk):
+                    r1 = min(rows, r0 + row_chunk)
+                    gc = g_reshaped[r0:r1].to(torch.bfloat16).permute(1, 0, 2).contiguous()
+                    grad_x_3d[r0:r1] = bmm_f32(gc, w_bf16).permute(1, 0, 2).to(ctx.x_dtype)
+                del w_bf16
+            else:
+                w_f32 = dequant_mxfp8_block32(weight.detach(), scale.detach()).view(
+                    groups, n_per_group, k_per_group
+                )
+                for r0 in range(0, rows, row_chunk):
+                    r1 = min(rows, r0 + row_chunk)
+                    gc = g_reshaped[r0:r1].permute(1, 0, 2).float().contiguous()
+                    grad_x_3d[r0:r1] = torch.bmm(gc, w_f32).permute(1, 0, 2).to(ctx.x_dtype)
+                del w_f32
+
+            return grad_x_3d.view(*x_shape), None, None, None, None
+
+    return _LinearGroupedQuantOrBF16Fn
+
+
+def linear_grouped_quant_or_bf16(
+    x_grouped: Any,
+    weight: Any,
+    scale: Any | None = None,
+    *,
+    groups: int,
+    backend: str = "torch_ref",
+) -> Any:
+    """Differentiable grouped frozen BF16/MXFP8 projection (`x_grouped [..., G, K_g]` -> `[..., G * N_g]`)."""
+    return _get_linear_grouped_quant_fn().apply(x_grouped, weight, scale, int(groups), backend)
