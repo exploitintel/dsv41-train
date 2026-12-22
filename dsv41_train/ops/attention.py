@@ -19,7 +19,7 @@ from typing import Any
 
 from ..config import DeepSeekV41Config
 from ..kernels.sparse_mla_bwd import sparse_mla_backward_chunked
-from ..quant import bmm_f32, linear_quant_or_bf16, mm_f32, rmsnorm
+from ..quant import bmm_f32, linear_grouped_quant_or_bf16, linear_quant_or_bf16, mm_f32, rmsnorm
 from .rope import apply_rope_tail_interleaved, build_cos_sin
 
 
@@ -357,6 +357,8 @@ def indexer_topk_select(
     query_chunk: int = 64,
     key_chunk: int = 16_384,
     backend: str = "torch_ref",
+    monotonic_pos_start: int | None = None,
+    monotonic_pos_cap: int | None = None,
 ) -> tuple[Any, Any | None]:
     """Deterministic DeepSeek-V4.1 indexer scoring and top-k selection with bounded memory at 256K.
 
@@ -402,13 +404,13 @@ def indexer_topk_select(
         assert candidate_blocks is not None
         blk_offs = torch.arange(candidate_block_size, device=device, dtype=torch.int64)
         cand_key_chunk = min(key_chunk, 4_096)
-        sparse_q_chunk = min(query_chunk, 32)
+        sparse_q_chunk = min(query_chunk, 128 if use_bf16_tc else 32)
         for start in range(0, t_local, sparse_q_chunk):
             end = min(t_local, start + sparse_q_chunk)
             b = end - start
             q_c = q_idx_local[start:end].to(work_dtype)
             w_c = w_scaled[start:end].float()
-            pos_c = query_positions_local[start:end]
+            pos_c = query_positions_local[start:end].to(dtype=torch.int64)
             vis_counts = (pos_c + 1) // compress_ratio
 
             cand_c = candidate_blocks[start:end].to(dtype=torch.int64)
@@ -438,7 +440,7 @@ def indexer_topk_select(
             for m0 in range(0, m_keys, cand_key_chunk):
                 m1 = min(m_keys, m0 + cand_key_chunk)
                 sub_valid = cand_valid[:, m0:m1]
-                if not sub_valid.any():
+                if (not q_idx_local.is_cuda) and (not sub_valid.any()):
                     continue
                 sub_keys = cand_keys[:, m0:m1].clamp(0, t_comp - 1)
                 k_sub = k_work[sub_keys]  # [B, km, D]
@@ -468,29 +470,37 @@ def indexer_topk_select(
         q_c = q_idx_local[start:end].to(work_dtype)
         q_flat = q_c.reshape(b * num_idx_heads, idx_head_dim)
         w_c = w_scaled[start:end].float()
-        pos_c = query_positions_local[start:end]
+        pos_c = query_positions_local[start:end].to(dtype=torch.int64)
         vis_counts = (pos_c + 1) // compress_ratio
 
         eligible_mask = comp_arange.unsqueeze(0) < vis_counts.unsqueeze(1)
         if candidate_blocks is not None:
-            cand_c = candidate_blocks[start:end]
+            cand_c = candidate_blocks[start:end].to(dtype=torch.int64)
             valid_cand = (cand_c >= 0) & (cand_c < num_blocks)
             cand_blk_mask = torch.zeros((b, num_blocks + 1), dtype=torch.bool, device=device)
             safe_cand = torch.where(valid_cand, cand_c, torch.full_like(cand_c, num_blocks))
             cand_blk_mask.scatter_(1, safe_cand, True)
+            last_vis_blk = torch.where(
+                vis_counts > 0,
+                ((vis_counts - 1).clamp(min=0) // candidate_block_size).clamp(max=num_blocks - 1),
+                torch.full_like(vis_counts, num_blocks),
+            )
+            cand_blk_mask.scatter_(1, last_vis_blk.unsqueeze(1), True)
             cand_blk_mask = cand_blk_mask[:, :num_blocks]
-            has_vis = vis_counts > 0
-            if has_vis.any():
-                last_vis_blk = ((vis_counts - 1).clamp(min=0) // candidate_block_size).clamp(max=num_blocks - 1)
-                cand_blk_mask[has_vis, last_vis_blk[has_vis]] = True
             cand_mask = cand_blk_mask.repeat_interleave(candidate_block_size, dim=1)[:, :t_comp]
             eligible_mask = eligible_mask & cand_mask
 
+        if monotonic_pos_start is not None and monotonic_pos_cap is not None:
+            max_pos_chunk = min(monotonic_pos_cap, monotonic_pos_start + end - 1)
+            max_k_end = min(t_comp, max(0, (max_pos_chunk + 1) // compress_ratio))
+        else:
+            max_k_end = t_comp
+
         masked_scores = torch.full((b, t_comp), neg_inf, dtype=torch.float32, device=device)
-        for k0 in range(0, t_comp, key_chunk):
-            k1 = min(t_comp, k0 + key_chunk)
+        for k0 in range(0, max_k_end, key_chunk):
+            k1 = min(max_k_end, k0 + key_chunk)
             tile_mask = eligible_mask[:, k0:k1]
-            if not tile_mask.any():
+            if (not q_idx_local.is_cuda) and (not tile_mask.any()):
                 continue
             dots = torch.matmul(q_flat, k_work[k0:k1].t()).view(b, num_idx_heads, k1 - k0).to(torch.bfloat16).float()
             dots.relu_()
@@ -591,7 +601,7 @@ def _sparse_mla_forward_impl(
         if has_idx and kv_idx_work is not None and topk_indices is not None:
             idx_c = topk_indices[start:end]
             idx_valid = idx_c >= 0
-            use_idx_chunk = bool(idx_valid.any().item())
+            use_idx_chunk = True if q.is_cuda else bool(idx_valid.any().item())
 
         if use_idx_chunk and kv_idx_work is not None:
             idx_clamped = idx_c.clamp(min=0)
@@ -762,14 +772,20 @@ def wo_projection_forward(
 
     o_unrot = apply_rope_tail_interleaved(attn_out, cos, sin, inverse=True)
 
-    o_grouped = o_unrot.reshape(t_local, o_groups, heads_per_group * head_dim)
-    group_outs = []
-    for g in range(o_groups):
-        r0, r1 = g * o_lora_rank, (g + 1) * o_lora_rank
-        w_g = wo_a_weight[r0:r1]
-        s_g = None if wo_a_scale is None else wo_a_scale[r0 // 32 : r1 // 32]
-        group_outs.append(linear_quant_or_bf16(o_grouped[:, g, :], w_g, s_g, backend=backend))
-    mid = torch.cat(group_outs, dim=-1)
+    k_per_group = heads_per_group * head_dim
+    o_grouped = o_unrot.reshape(t_local, o_groups, k_per_group)
+    if wo_a_scale is None or (o_lora_rank % 32 == 0 and k_per_group % 32 == 0):
+        mid = linear_grouped_quant_or_bf16(
+            o_grouped, wo_a_weight, wo_a_scale, groups=o_groups, backend=backend
+        )
+    else:
+        group_outs = []
+        for g in range(o_groups):
+            r0, r1 = g * o_lora_rank, (g + 1) * o_lora_rank
+            w_g = wo_a_weight[r0:r1]
+            s_g = wo_a_scale[r0 // 32 : r1 // 32]
+            group_outs.append(linear_quant_or_bf16(o_grouped[:, g, :], w_g, s_g, backend=backend))
+        mid = torch.cat(group_outs, dim=-1)
 
     la, lb, lscale = lora_wo_b if lora_wo_b is not None else (None, None, 0.0)
     return linear_quant_or_bf16(
@@ -824,6 +840,7 @@ def attention_layer_forward(
     lora_tensors: dict[str, tuple[Any, Any, float]] | None = None,
     backend: str = "torch_ref",
     skip_kv_compress: bool = False,
+    monotonic_positions: bool = False,
 ) -> tuple[Any, Any]:
     """Run one differentiable DeepSeek-V4.1 attention layer under SP=world_size."""
     import torch
@@ -934,6 +951,7 @@ def attention_layer_forward(
                     else None
                 )
                 emit_cand = cfg.candidate_topk_blocks if layer_id == cfg.candidate_source_layer_id else 0
+                idx_q_chunk = 256 if (backend == "sm121" and iq.is_cuda) else 64
                 topk_idx, cand_out = indexer_topk_select(
                     iq,
                     iw,
@@ -944,7 +962,10 @@ def attention_layer_forward(
                     candidate_blocks=use_cand,
                     candidate_block_size=cfg.candidate_block_size,
                     emit_candidate_blocks=emit_cand,
+                    query_chunk=idx_q_chunk,
                     backend=backend,
+                    monotonic_pos_start=(sp_start if monotonic_positions else None),
+                    monotonic_pos_cap=(max(0, full_seq_len - 1) if monotonic_positions else None),
                 )
             shared.active_topk_indices = topk_idx
             if shared.saved_topk_by_layer is not None:

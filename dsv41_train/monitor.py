@@ -33,14 +33,14 @@ from urllib.parse import urlparse
 
 # Default 8-Spark placeholder topology; override via --nodes-file or DSV41_NODES_JSON.
 SPARK_NODES: tuple[dict[str, Any], ...] = (
-    {"rank": 0, "name": "spark-0001", "ip": "192.0.2.1", "fabric": "10.30.0.1"},
-    {"rank": 1, "name": "spark-0002", "ip": "192.0.2.2", "fabric": "10.30.0.2"},
-    {"rank": 2, "name": "spark-0003", "ip": "192.0.2.3", "fabric": "10.30.0.3"},
-    {"rank": 3, "name": "spark-0004", "ip": "192.0.2.4", "fabric": "10.30.0.4"},
-    {"rank": 4, "name": "spark-0005", "ip": "192.0.2.5", "fabric": "10.30.0.5"},
-    {"rank": 5, "name": "spark-0006", "ip": "192.0.2.6", "fabric": "10.30.0.6"},
-    {"rank": 6, "name": "spark-0007", "ip": "192.0.2.7", "fabric": "10.30.0.7"},
-    {"rank": 7, "name": "spark-0008", "ip": "192.0.2.8", "fabric": "10.30.0.8"},
+    {"rank": 0, "name": "spark-node-1", "ip": "192.0.2.1", "fabric": "10.30.0.1"},
+    {"rank": 1, "name": "spark-node-2", "ip": "192.0.2.2", "fabric": "10.30.0.2"},
+    {"rank": 2, "name": "spark-node-3", "ip": "192.0.2.3", "fabric": "10.30.0.3"},
+    {"rank": 3, "name": "spark-node-4", "ip": "192.0.2.4", "fabric": "10.30.0.4"},
+    {"rank": 4, "name": "spark-node-5", "ip": "192.0.2.5", "fabric": "10.30.0.5"},
+    {"rank": 5, "name": "spark-node-6", "ip": "192.0.2.6", "fabric": "10.30.0.6"},
+    {"rank": 6, "name": "spark-node-7", "ip": "192.0.2.7", "fabric": "10.30.0.7"},
+    {"rank": 7, "name": "spark-node-8", "ip": "192.0.2.8", "fabric": "10.30.0.8"},
 )
 
 
@@ -1215,7 +1215,7 @@ function updateUI(st) {
   barEl.style.width = (isEvalPhase ? evalPct : trainPct).toFixed(2) + '%';
 
   let lbl = `Step ${p.step || 0} / ${p.total_steps || 140} · Epoch ${(p.epoch || 0) + 1} / ${p.epochs || 2}`;
-  if (p.phase === 'loading_weights') lbl = 'Loading 476 GiB sharded 1017 weights onto 8 Sparks (65.3 GiB/rank)...';
+  if (p.phase === 'loading_weights') lbl = 'Loading 476 GiB sharded weights onto 8 Sparks (65.3 GiB/rank)...';
   else if (p.phase === 'eval_step0') lbl = evalRow > 0 ? `Step-0 validation · running row ${evalRow}/${evalTot} (${evalDone} done, ${evalPct.toFixed(0)}%)` : `Step-0 validation · starting (${evalTot} rows)...`;
   else if (p.phase === 'eval') lbl = evalRow > 0 ? `Validation @step ${p.step || 0} · running row ${evalRow}/${evalTot} (${evalDone} done, ${evalPct.toFixed(0)}%)` : `Validation @step ${p.step || 0} · starting (${evalTot} rows)...`;
   else if (p.phase === 'training') lbl += ` · Microbatch ${p.microbatch || 0}/${p.microbatch_total || 4} (${trainPct.toFixed(1)}%)`;

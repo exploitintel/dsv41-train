@@ -656,6 +656,7 @@ class DeepSeekV41Model:
         allow_synthetic_engram: bool = False,
         moe_chunk_tokens: int = 8_192,
         ce_chunk_tokens: int = 4_096,
+        available_gib: float = 112.0,
     ):
         cfg.validate_ep_alignment(world_size)
         if lora is not None and (lora.vp_world_size != world_size or lora.vp_rank != rank):
@@ -673,8 +674,21 @@ class DeepSeekV41Model:
         self.allow_synthetic_engram = allow_synthetic_engram
         self.moe_chunk_tokens = moe_chunk_tokens
         self.ce_chunk_tokens = ce_chunk_tokens
+        self.available_gib = float(available_gib)
 
         device = weights["embed.weight"].device
+        if backend == "sm121" and device.type == "cuda":
+            from .kernels.moe_mxfp4_grouped import pack_local_experts_in_place
+
+            experts_per_rank = cfg.n_routed_experts // world_size
+            pack_local_experts_in_place(
+                weights,
+                num_hidden_layers=cfg.num_hidden_layers,
+                expert_start=rank * experts_per_rank,
+                experts_per_rank=experts_per_rank,
+                hidden_size=cfg.hidden_size,
+                intermediate_size=cfg.moe_intermediate_size,
+            )
         self._inv_freq_plain = compute_inv_freq(
             rope_dim=cfg.qk_rope_head_dim, compress_ratio=0, device=device
         )
@@ -763,7 +777,8 @@ class DeepSeekV41Model:
         lora_dict: dict[str, tuple[Any, Any, float]],
         shared: AttentionSharedState,
         skip_kv_compress: bool = False,
-    ) -> tuple[Any, Any]:
+        return_routed: bool = False,
+    ) -> Any:
         """Run one transformer block (optional Engram -> lagged mHC + CSA2 attn -> lagged mHC + MoE)."""
         cfg = self.cfg
 
@@ -821,6 +836,7 @@ class DeepSeekV41Model:
             lora_tensors=lora_dict,
             backend=self.backend,
             skip_kv_compress=skip_kv_compress,
+            monotonic_positions=True,
         )
         residual = mhc_post(attn_out, residual, post_mix, comb_mix)
 
@@ -846,7 +862,12 @@ class DeepSeekV41Model:
             world_size=self.world_size,
             chunk_tokens=self.moe_chunk_tokens,
             backend=self.backend,
+            return_routed=return_routed,
         )
+        if return_routed:
+            ffn_out, y_routed = ffn_out
+            residual = mhc_post(ffn_out, residual, post_mix, comb_mix)
+            return residual, pre_mix, y_routed
         residual = mhc_post(ffn_out, residual, post_mix, comb_mix)
         return residual, pre_mix
 
@@ -905,36 +926,152 @@ class DeepSeekV41Model:
         collapsed = mhc_collapse(residual, pre_mix)
         return rmsnorm(collapsed, self.weights["norm.weight"], cfg.rms_norm_eps, backend=self.backend)
 
+    @staticmethod
+    def _trim_trailing_exact_zero_loss(
+        input_ids: Any,
+        loss_weights: Any,
+        engram_hashes_by_layer: dict[int, Any] | None,
+    ) -> tuple[Any, Any, dict[int, Any] | None]:
+        """Trim strictly causal trailing positions whose `loss_weight == 0.0` exactly.
+
+        Preserves any negative or non-finite (`NaN`/`Inf`) entries so `_validate_ce_targets_and_weights`
+        still rejects malformed inputs identically.
+        """
+        if getattr(input_ids, "ndim", 0) != 1 or getattr(loss_weights, "ndim", 0) != 1:
+            raise ValueError(
+                f"expected 1D input_ids and loss_weights, got shapes {tuple(input_ids.shape)} and {tuple(loss_weights.shape)}"
+            )
+        full_len = int(input_ids.shape[0])
+        if int(loss_weights.shape[0]) != full_len:
+            raise ValueError(
+                f"input_ids length {full_len} != loss_weights length {int(loss_weights.shape[0])}"
+            )
+        if full_len <= 2:
+            return input_ids, loss_weights, engram_hashes_by_layer
+        nz = (loss_weights[1:] != 0.0).nonzero(as_tuple=False)
+        trim_len = 2 if nz.numel() == 0 else int(nz[-1, 0].item()) + 2
+        if trim_len >= full_len:
+            return input_ids, loss_weights, engram_hashes_by_layer
+        trimmed_hashes = (
+            {lid: h[:trim_len] for lid, h in engram_hashes_by_layer.items()}
+            if engram_hashes_by_layer is not None
+            else None
+        )
+        return input_ids[:trim_len], loss_weights[:trim_len], trimmed_hashes
+
+    def _select_adaptive_cache_mode(
+        self,
+        *,
+        full_len: int,
+        t_local: int,
+        checkpoint_segment_layers: int,
+        adaptive_checkpointing: bool,
+        full_cache_max_t_local: int,
+        routed_cache_max_t_local: int,
+    ) -> tuple[bool, bool, bool]:
+        """Choose `(full_layer_cache, cache_all_y_routed, cache_top_y_routed)` within `self.available_gib`.
+
+        Every optional cache tier requires `>= 8.0 GiB` headroom on 40-layer runs, automatically
+        downgrading when `--available-gib`, `--checkpoint-segment-layers`, or `--moe-chunk-tokens`
+        leaves insufficient unified-memory margin.
+        """
+        cfg = self.cfg
+        gib = float(1 << 30)
+        num_segments = cfg.num_hidden_layers // checkpoint_segment_layers
+
+        if cfg.num_hidden_layers == 40:
+            from .config import TrainConfig, estimate_memory_gib
+
+            base_tcfg = TrainConfig(
+                world_size=self.world_size,
+                max_seq_len=max(2, full_len),
+                checkpoint_segment_layers=checkpoint_segment_layers,
+                adaptive_checkpointing=False,
+                moe_chunk_tokens=self.moe_chunk_tokens,
+                ce_chunk_tokens=self.ce_chunk_tokens,
+                available_gib_per_node=self.available_gib,
+            )
+            base_est = estimate_memory_gib(cfg, base_tcfg, seq_len=full_len)
+            spare_gib = base_est.headroom_gib - 8.0
+        else:
+            # Tiny synthetic unit-test configs (< 40 layers, <= a few MiB).
+            spare_gib = self.available_gib
+
+        one_res_gib = (t_local * cfg.hc_mult * cfg.hidden_size * 2.0) / gib
+        one_routed_gib = (t_local * cfg.hidden_size * 2.0) / gib
+        one_eng_kv_gib = (t_local * (cfg.hc_mult + 1) * cfg.hidden_size * 2.0) / gib
+        base_seg_gib = (num_segments + (2 * checkpoint_segment_layers - 1)) * one_res_gib
+
+        if adaptive_checkpointing and t_local <= full_cache_max_t_local:
+            full_cache_gib = (
+                (2 * cfg.num_hidden_layers + len(cfg.engram_layer_ids)) * one_res_gib
+                + cfg.num_hidden_layers * one_routed_gib
+                + len(cfg.engram_layer_ids) * one_eng_kv_gib
+            )
+            if full_cache_gib - base_seg_gib <= spare_gib:
+                return True, False, False
+
+        if (
+            adaptive_checkpointing
+            and checkpoint_segment_layers <= 4
+            and t_local <= routed_cache_max_t_local
+        ):
+            all_routed_gib = cfg.num_hidden_layers * one_routed_gib
+            if all_routed_gib <= spare_gib:
+                return False, True, False
+
+        top_routed_gib = num_segments * one_routed_gib
+        cache_top = top_routed_gib <= spare_gib
+        return False, False, cache_top
+
     def forward_backward_loss(
         self,
         input_ids: Any,
         loss_weights: Any,
         *,
         checkpoint_segment_layers: int = 4,
+        adaptive_checkpointing: bool = True,
         loss_scale: float = 1.0,
         engram_hashes_by_layer: dict[int, Any] | None = None,
+        full_cache_max_t_local: int = 8_192,
+        routed_cache_max_t_local: int = 20_480,
     ) -> tuple[Any, float, float]:
-        """Memory-bounded 4-layer segment-checkpointed forward + backward pass for 256K LoRA training.
+        """Memory-bounded adaptive/segment-checkpointed forward + backward pass for 256K LoRA training.
 
-        Saves only `num_hidden_layers // checkpoint_segment_layers` residual boundaries (`10` at 40/4),
-        the 4 compressed KV source caches, and int32 top-k indices (~12.7 GiB total at 243K tokens).
-        Propagates exact cross-segment gradients through `residual`, `pre_mix`, AND shared `kv_comp`
+        Adaptive tiers (dynamically gated on `>= 8.0 GiB` headroom under `self.available_gib`):
+        - Tier 1 (`t_local <= 8,192`, `seq_len <= 65,536` at `W=8`): caches all 40 layers' sublayer
+          states + routed MoE outputs in Phase 1 (`0` Attention/Engram/MoE forward recomputations).
+        - Tier 2 (`8,192 < t_local <= 20,480`, `65,536 < seq_len <= 163,840` at `W=8`): 4-layer segment
+          boundaries + all 40 layers' routed MoE outputs cached (`0` MoE routed recomputations).
+        - Tier 3 (`t_local > 20,480`, e.g. `204K..262K` & Gate 3): 4-layer segment boundaries
+          + segment-top & segment-replay routed MoE outputs cached (`0` Step-B MoE routed recomputations).
+        Propagates exact cross-segment gradients through `residual`, `pre_mix`, and shared `kv_comp`
         from KV source layers `[2, 8, 14, 20]`. Accumulates gradients directly into `self.lora`.
         """
         import torch
 
         cfg = self.cfg
-        full_len = input_ids.shape[0]
-        if full_len < 2:
-            raise ValueError(f"sequence must have >= 2 tokens for next-token loss, got {full_len}")
+        if getattr(input_ids, "ndim", 0) != 1:
+            raise ValueError(f"expected 1D input_ids, got shape {tuple(input_ids.shape)}")
+        raw_len = int(input_ids.shape[0])
+        if raw_len < 2:
+            raise ValueError(f"sequence must have >= 2 tokens for next-token loss, got {raw_len}")
         if checkpoint_segment_layers < 1 or cfg.num_hidden_layers % checkpoint_segment_layers != 0:
             raise ValueError(
                 f"checkpoint_segment_layers={checkpoint_segment_layers} must divide "
                 f"num_hidden_layers={cfg.num_hidden_layers}"
             )
 
+        input_ids, loss_weights, engram_hashes_by_layer = self._trim_trailing_exact_zero_loss(
+            input_ids, loss_weights, engram_hashes_by_layer
+        )
+        full_len = int(input_ids.shape[0])
+
         device = self.weights["embed.weight"].device
         input_ids = input_ids.to(device=device, dtype=torch.int64)
+        loss_weights = loss_weights.to(device=device, dtype=torch.float32)
+        # Fail-fast before Phase 1 40-layer forward if targets or loss_weights are malformed.
+        _validate_ce_targets_and_weights(input_ids[1:], loss_weights[1:], cfg.vocab_size)
         positions_full = torch.arange(full_len, dtype=torch.int64, device=device)
 
         engram_hashes_full, token_mask_full = self._resolve_engram_hashes(
@@ -953,31 +1090,186 @@ class DeepSeekV41Model:
         has_layer_lora = any(k != "head.weight" for k in lora_dict)
         num_segments = cfg.num_hidden_layers // checkpoint_segment_layers
 
+        if has_layer_lora:
+            full_layer_cache, cache_all_y_routed, cache_top_y_routed = self._select_adaptive_cache_mode(
+                full_len=full_len,
+                t_local=t_local,
+                checkpoint_segment_layers=checkpoint_segment_layers,
+                adaptive_checkpointing=adaptive_checkpointing,
+                full_cache_max_t_local=full_cache_max_t_local,
+                routed_cache_max_t_local=routed_cache_max_t_local,
+            )
+        else:
+            full_layer_cache = cache_all_y_routed = cache_top_y_routed = False
+
         # Phase 1: Full forward pass under no_grad.
-        # Only retain segment boundaries, KV caches, and top-k indices when Phase 3 is needed.
-        seg_boundaries: list[tuple[Any, Any] | None] = [None] * num_segments if has_layer_lora else []
+        seg_boundaries: list[tuple[Any, Any] | None] = (
+            [None] * num_segments if (has_layer_lora and not full_layer_cache) else []
+        )
+        phase1_y_routed: list[Any | None] = [None] * cfg.num_hidden_layers if has_layer_lora else []
+        full_cache_entries: list[list[Any] | None] = (
+            [None] * cfg.num_hidden_layers if full_layer_cache else []
+        )
         saved_topk_by_layer: dict[int, Any] | None = {} if has_layer_lora else None
         fwd_shared = AttentionSharedState(saved_topk_by_layer=saved_topk_by_layer)
+
+        def _run_engram_and_attn_with_shared(
+            layer_idx: int,
+            r_in: Any,
+            p_in: Any,
+            shared_state: AttentionSharedState,
+            *,
+            skip_kv_comp: bool,
+        ) -> tuple[Any, Any, Any, Any]:
+            r_after_eng = r_in
+            eng_kv = None
+            if layer_idx in cfg.engram_layer_ids:
+                from .ops.engram import compute_engram_kv_sp, engram_gate_apply
+
+                idx_i = cfg.engram_layer_ids.index(layer_idx)
+                table_rows = cfg.engram_num_embeddings[idx_i]
+                shard_rows = math.ceil(table_rows / self.world_size)
+                e_start = min(table_rows, self.rank * shard_rows)
+                e_end = min(table_rows, e_start + shard_rows)
+                eng_kv = compute_engram_kv_sp(
+                    engram_hashes_full[layer_idx],
+                    t_local=r_after_eng.shape[0],
+                    embed_weight_fp8=self.weights[f"layers.{layer_idx}.engram.embed.weight"],
+                    embed_scale_u8=self.weights[f"layers.{layer_idx}.engram.embed.scale"],
+                    wkv_weight=self.weights[f"layers.{layer_idx}.engram.wkv.weight"],
+                    wkv_scale=self.weights.get(f"layers.{layer_idx}.engram.wkv.scale"),
+                    shard_start=e_start,
+                    shard_end=e_end,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    backend=self.backend,
+                )
+                r_after_eng = engram_gate_apply(
+                    r_after_eng,
+                    eng_kv,
+                    self.weights[f"layers.{layer_idx}.engram.q_weight"],
+                    self.weights[f"layers.{layer_idx}.engram.k_weight"],
+                    eps=cfg.rms_norm_eps,
+                    token_mask=token_mask_local,
+                    backend=self.backend,
+                )
+            x_a_ng, post_a_ng, comb_a_ng, p_mid_ng = mhc_pre_lagged(
+                r_after_eng,
+                p_in,
+                self.weights[f"layers.{layer_idx}.hc_attn_fn"],
+                self.weights[f"layers.{layer_idx}.hc_attn_scale"],
+                self.weights[f"layers.{layer_idx}.hc_attn_base"],
+                self.weights[f"layers.{layer_idx}.attn_norm.weight"],
+                rms_eps=cfg.rms_norm_eps,
+                hc_eps=cfg.hc_eps,
+                sinkhorn_iters=cfg.hc_sinkhorn_iters,
+                backend=self.backend,
+            )
+            inv_f = self._inv_freq_yarn if cfg.compress_ratios[layer_idx] > 0 else self._inv_freq_plain
+            attn_o_ng, _ = attention_layer_forward(
+                layer_idx,
+                x_a_ng,
+                pos_local_clamped,
+                positions_full,
+                self.weights,
+                cfg,
+                shared_state,
+                inv_freq=inv_f,
+                full_seq_len=full_len,
+                rank=self.rank,
+                world_size=self.world_size,
+                lora_tensors=lora_dict,
+                backend=self.backend,
+                skip_kv_compress=skip_kv_comp,
+                monotonic_positions=True,
+            )
+            r_mid_ng = mhc_post(attn_o_ng, r_after_eng, post_a_ng, comb_a_ng)
+            del x_a_ng, post_a_ng, comb_a_ng, attn_o_ng
+            return r_after_eng, eng_kv, r_mid_ng, p_mid_ng
 
         with torch.no_grad():
             hidden_local = self.weights["embed.weight"][ids_local]
             residual, pre_mix = initial_mhc_state(hidden_local, cfg.hc_mult)
             for layer_id in range(cfg.num_hidden_layers):
-                if has_layer_lora and layer_id % checkpoint_segment_layers == 0:
-                    seg_idx = layer_id // checkpoint_segment_layers
-                    seg_boundaries[seg_idx] = (residual.detach().clone(), pre_mix.detach().clone())
-                residual, pre_mix = self._run_layer(
-                    layer_id,
-                    residual,
-                    pre_mix,
-                    pos_local_clamped=pos_local_clamped,
-                    positions_full=positions_full,
-                    full_len=full_len,
-                    engram_hashes_full=engram_hashes_full,
-                    token_mask_local=token_mask_local,
-                    lora_dict=lora_dict,
-                    shared=fwd_shared,
-                )
+                if full_layer_cache:
+                    r_in_keep = residual if (layer_id in cfg.engram_layer_ids) else None
+                    p_in_keep = pre_mix
+                    r_e_p1, eng_kv_p1, r_mid_p1, p_mid_p1 = _run_engram_and_attn_with_shared(
+                        layer_id, residual, pre_mix, fwd_shared, skip_kv_comp=False
+                    )
+                    x_f_p1, post_f_p1, comb_f_p1, next_pre = mhc_pre_lagged(
+                        r_mid_p1,
+                        p_mid_p1,
+                        self.weights[f"layers.{layer_id}.hc_ffn_fn"],
+                        self.weights[f"layers.{layer_id}.hc_ffn_scale"],
+                        self.weights[f"layers.{layer_id}.hc_ffn_base"],
+                        self.weights[f"layers.{layer_id}.ffn_norm.weight"],
+                        rms_eps=cfg.rms_norm_eps,
+                        hc_eps=cfg.hc_eps,
+                        sinkhorn_iters=cfg.hc_sinkhorn_iters,
+                        backend=self.backend,
+                    )
+                    ffn_o_p1, y_routed_p1 = moe_layer_forward(
+                        layer_id,
+                        x_f_p1,
+                        self.weights,
+                        cfg,
+                        rank=self.rank,
+                        world_size=self.world_size,
+                        chunk_tokens=self.moe_chunk_tokens,
+                        backend=self.backend,
+                        return_routed=True,
+                    )
+                    next_res = mhc_post(ffn_o_p1, r_mid_p1, post_f_p1, comb_f_p1)
+                    full_cache_entries[layer_id] = [
+                        r_in_keep,
+                        p_in_keep,
+                        r_e_p1,
+                        eng_kv_p1,
+                        r_mid_p1,
+                        p_mid_p1,
+                        y_routed_p1,
+                    ]
+                    residual, pre_mix = next_res, next_pre
+                    del r_in_keep, p_in_keep, r_e_p1, eng_kv_p1, r_mid_p1, p_mid_p1
+                    del x_f_p1, post_f_p1, comb_f_p1, ffn_o_p1, y_routed_p1, next_res, next_pre
+                else:
+                    if has_layer_lora and layer_id % checkpoint_segment_layers == 0:
+                        seg_idx = layer_id // checkpoint_segment_layers
+                        seg_boundaries[seg_idx] = (residual.detach().clone(), pre_mix.detach().clone())
+                    need_p1_routed = has_layer_lora and (
+                        cache_all_y_routed
+                        or (cache_top_y_routed and ((layer_id + 1) % checkpoint_segment_layers == 0))
+                    )
+                    if need_p1_routed:
+                        residual, pre_mix, y_r_p1 = self._run_layer(
+                            layer_id,
+                            residual,
+                            pre_mix,
+                            pos_local_clamped=pos_local_clamped,
+                            positions_full=positions_full,
+                            full_len=full_len,
+                            engram_hashes_full=engram_hashes_full,
+                            token_mask_local=token_mask_local,
+                            lora_dict=lora_dict,
+                            shared=fwd_shared,
+                            return_routed=True,
+                        )
+                        phase1_y_routed[layer_id] = y_r_p1
+                        del y_r_p1
+                    else:
+                        residual, pre_mix = self._run_layer(
+                            layer_id,
+                            residual,
+                            pre_mix,
+                            pos_local_clamped=pos_local_clamped,
+                            positions_full=positions_full,
+                            full_len=full_len,
+                            engram_hashes_full=engram_hashes_full,
+                            token_mask_local=token_mask_local,
+                            lora_dict=lora_dict,
+                            shared=fwd_shared,
+                        )
             final_residual = residual.detach().clone() if has_layer_lora else None
             final_pre_mix = pre_mix.detach().clone() if has_layer_lora else None
             saved_kv_caches = (
@@ -1041,300 +1333,285 @@ class DeepSeekV41Model:
         d_pre_mix = f_pre_leaf.grad.detach()
         del final_residual, final_pre_mix, f_res_leaf, f_pre_leaf, f_out, d_hidden
 
-        # Phase 3: Reverse segment recompute + strictly serialized sublayer backward.
+        # Phase 3: Reverse sublayer-serialized backward.
         # Every collective executes in deterministic total order on every rank:
         #   FFN (EP all_to_all) -> Attn (SWA halo P2P) -> KV compressor (single all_reduce)
-        # eliminating multi-branch autograd collective reordering deadlocks while keeping
-        # at most 1 sublayer's autograd graph live at any instant.
+        # keeping at most 1 sublayer's autograd graph live at any instant.
         dkv_source_acc: dict[int, Any] = {}
+        grad_box: list[Any] = [d_residual, d_pre_mix]
+        del d_residual, d_pre_mix
 
-        for seg in range(num_segments - 1, -1, -1):
-            l_start = seg * checkpoint_segment_layers
-            l_end = l_start + checkpoint_segment_layers
-            boundary = seg_boundaries[seg]
-            assert boundary is not None
-            seg_boundaries[seg] = None
+        def _backward_one_layer(lid: int, entry_box: list[Any], g_box: list[Any]) -> None:
+            """Backprop one layer while clearing `entry_box` and `g_box` slots before Step C / Step F."""
+            inv_freq = self._inv_freq_yarn if cfg.compress_ratios[lid] > 0 else self._inv_freq_plain
 
-            # Lightweight no_grad forward over this segment to capture per-layer inputs and mid-layer
-            # (post-attention) states for l_start .. l_end-2, eliminating 30 redundant Attention forwards
-            # and 2 redundant Engram reduce_scatters per microbatch across 40 layers.
-            # Entry tuple: (res_in, pre_in, r_e, engram_kv, res_mid, pre_mid).
-            layer_entries: list[tuple[Any, Any, Any, Any, Any, Any]] = []
-            seg_fwd_shared: AttentionSharedState | None = AttentionSharedState(
-                kv_cache_by_source=saved_kv_caches,
+            # Pop Step B inputs from entry_box and g_box so refcounts hit 0 BEFORE Step C allocates!
+            res_mid_ng, pre_mid_ng, y_routed_cached = entry_box[4], entry_box[5], entry_box[6]
+            entry_box[4] = entry_box[5] = entry_box[6] = None
+            d_res_in, d_pre_in = g_box[0], g_box[1]
+            g_box[0] = g_box[1] = None
+
+            # Step B: FFN sublayer backward (0 forward EP collectives when y_routed_cached is present!).
+            res_mid_leaf = res_mid_ng.detach().requires_grad_(True)
+            pre_mid_leaf = pre_mid_ng.detach().requires_grad_(True)
+            x_ffn, post_f, comb_f, pre_out = mhc_pre_lagged(
+                res_mid_leaf,
+                pre_mid_leaf,
+                self.weights[f"layers.{lid}.hc_ffn_fn"],
+                self.weights[f"layers.{lid}.hc_ffn_scale"],
+                self.weights[f"layers.{lid}.hc_ffn_base"],
+                self.weights[f"layers.{lid}.ffn_norm.weight"],
+                rms_eps=cfg.rms_norm_eps,
+                hc_eps=cfg.hc_eps,
+                sinkhorn_iters=cfg.hc_sinkhorn_iters,
+                backend=self.backend,
+            )
+            ffn_out = moe_layer_forward(
+                lid,
+                x_ffn,
+                self.weights,
+                cfg,
+                rank=self.rank,
+                world_size=self.world_size,
+                chunk_tokens=self.moe_chunk_tokens,
+                backend=self.backend,
+                cached_routed_out=y_routed_cached,
+            )
+            res_out = mhc_post(ffn_out, res_mid_leaf, post_f, comb_f)
+            torch.autograd.backward([res_out, pre_out], [d_res_in, d_pre_in])
+            assert res_mid_leaf.grad is not None and pre_mid_leaf.grad is not None
+            d_res_mid = res_mid_leaf.grad.detach()
+            d_pre_mid = pre_mid_leaf.grad.detach()
+            del d_res_in, d_pre_in, y_routed_cached
+            del res_mid_ng, pre_mid_ng, res_mid_leaf, pre_mid_leaf, x_ffn, post_f, comb_f, pre_out, ffn_out, res_out
+
+            # Pop Step C inputs from entry_box so they free immediately after Step E.
+            pre_layer_in, r_e = entry_box[1], entry_box[2]
+            entry_box[1] = entry_box[2] = None
+
+            # Step C: Attention sublayer backward (ONLY collective: SWA halo P2P).
+            r_e_leaf = r_e.detach().requires_grad_(True)
+            pre_in_leaf = pre_layer_in.detach().requires_grad_(True)
+            x_attn_live, post_a, comb_a, pre_mid_live = mhc_pre_lagged(
+                r_e_leaf,
+                pre_in_leaf,
+                self.weights[f"layers.{lid}.hc_attn_fn"],
+                self.weights[f"layers.{lid}.hc_attn_scale"],
+                self.weights[f"layers.{lid}.hc_attn_base"],
+                self.weights[f"layers.{lid}.attn_norm.weight"],
+                rms_eps=cfg.rms_norm_eps,
+                hc_eps=cfg.hc_eps,
+                sinkhorn_iters=cfg.hc_sinkhorn_iters,
+                backend=self.backend,
+            )
+            x_attn_leaf = x_attn_live.detach().requires_grad_(True)
+            kv_src = active_source_layer(lid, cfg.kv_source_layer_ids) if cfg.compress_ratios[lid] > 0 else None
+            kv_leaf = (
+                saved_kv_caches[kv_src].detach().requires_grad_(True)
+                if kv_src is not None
+                else None
+            )
+            attn_bwd_shared = AttentionSharedState(
+                kv_cache_by_source=({kv_src: kv_leaf} if (kv_src is not None and kv_leaf is not None) else {}),
                 precomputed_topk_by_layer=saved_topk_by_layer,
             )
+            attn_out, _ = attention_layer_forward(
+                lid,
+                x_attn_leaf,
+                pos_local_clamped,
+                positions_full,
+                self.weights,
+                cfg,
+                attn_bwd_shared,
+                inv_freq=inv_freq,
+                full_seq_len=full_len,
+                rank=self.rank,
+                world_size=self.world_size,
+                lora_tensors=lora_dict,
+                backend=self.backend,
+                skip_kv_compress=True,
+                monotonic_positions=True,
+            )
+            res_mid_live = mhc_post(attn_out, r_e_leaf, post_a, comb_a)
+            torch.autograd.backward([res_mid_live, pre_mid_live], [d_res_mid, d_pre_mid])
+            assert x_attn_leaf.grad is not None and r_e_leaf.grad is not None
+            dx_attn = x_attn_leaf.grad.detach()
+            del d_res_mid, d_pre_mid
 
-            def _run_engram_and_attn_ng(
-                layer_idx: int, r_in: Any, p_in: Any
-            ) -> tuple[Any, Any, Any, Any]:
-                r_after_eng = r_in
-                eng_kv = None
-                if layer_idx in cfg.engram_layer_ids:
-                    from .ops.engram import compute_engram_kv_sp, engram_gate_apply
+            if kv_src is not None and kv_leaf is not None and kv_leaf.grad is not None:
+                g_kv = kv_leaf.grad.detach().float()
+                if kv_src in dkv_source_acc:
+                    dkv_source_acc[kv_src].add_(g_kv)
+                else:
+                    dkv_source_acc[kv_src] = g_kv
+            del attn_out, res_mid_live, pre_mid_live, post_a, comb_a, attn_bwd_shared, kv_leaf
 
-                    idx_i = cfg.engram_layer_ids.index(layer_idx)
-                    table_rows = cfg.engram_num_embeddings[idx_i]
-                    shard_rows = math.ceil(table_rows / self.world_size)
-                    e_start = min(table_rows, self.rank * shard_rows)
-                    e_end = min(table_rows, e_start + shard_rows)
-                    eng_kv = compute_engram_kv_sp(
-                        engram_hashes_full[layer_idx],
-                        t_local=r_after_eng.shape[0],
-                        embed_weight_fp8=self.weights[f"layers.{layer_idx}.engram.embed.weight"],
-                        embed_scale_u8=self.weights[f"layers.{layer_idx}.engram.embed.scale"],
-                        wkv_weight=self.weights[f"layers.{layer_idx}.engram.wkv.weight"],
-                        wkv_scale=self.weights.get(f"layers.{layer_idx}.engram.wkv.scale"),
-                        shard_start=e_start,
-                        shard_end=e_end,
+            # Step D: KV compressor backward (ONLY on KV source layers; single all_reduce).
+            if lid in cfg.kv_source_layer_ids:
+                if lid in dkv_source_acc:
+                    x_comp_leaf = x_attn_live.detach().requires_grad_(True)
+                    kv_comp_live, _, _ = compute_compressed_kv_for_source(
+                        lid,
+                        x_comp_leaf,
+                        positions_full,
+                        self.weights,
+                        cfg,
+                        inv_freq=inv_freq,
+                        full_seq_len=full_len,
                         rank=self.rank,
                         world_size=self.world_size,
-                        backend=self.backend,
                     )
-                    r_after_eng = engram_gate_apply(
-                        r_after_eng,
-                        eng_kv,
-                        self.weights[f"layers.{layer_idx}.engram.q_weight"],
-                        self.weights[f"layers.{layer_idx}.engram.k_weight"],
-                        eps=cfg.rms_norm_eps,
-                        token_mask=token_mask_local,
-                        backend=self.backend,
-                    )
-                x_a_ng, post_a_ng, comb_a_ng, p_mid_ng = mhc_pre_lagged(
-                    r_after_eng,
-                    p_in,
-                    self.weights[f"layers.{layer_idx}.hc_attn_fn"],
-                    self.weights[f"layers.{layer_idx}.hc_attn_scale"],
-                    self.weights[f"layers.{layer_idx}.hc_attn_base"],
-                    self.weights[f"layers.{layer_idx}.attn_norm.weight"],
-                    rms_eps=cfg.rms_norm_eps,
-                    hc_eps=cfg.hc_eps,
-                    sinkhorn_iters=cfg.hc_sinkhorn_iters,
+                    dkv_total = dkv_source_acc.pop(lid).to(kv_comp_live.dtype)
+                    torch.autograd.backward([kv_comp_live], [dkv_total])
+                    assert x_comp_leaf.grad is not None
+                    dx_attn = (dx_attn.float() + x_comp_leaf.grad.detach().float()).to(dx_attn.dtype)
+                    del x_comp_leaf, kv_comp_live, dkv_total
+                saved_kv_caches.pop(lid, None)
+
+            # Step E: Backprop dx_attn through mhc_pre_lagged (pure local, 0 collectives).
+            torch.autograd.backward([x_attn_live], [dx_attn])
+            assert r_e_leaf.grad is not None and pre_in_leaf.grad is not None
+            d_r_e_total = r_e_leaf.grad.detach()
+            next_d_pre_mix = pre_in_leaf.grad.detach()
+            del x_attn_live, x_attn_leaf, dx_attn, r_e_leaf, pre_in_leaf, r_e, pre_layer_in
+
+            # Step F: EngramGate backward reusing `engram_kv_cached` (0 collectives!).
+            res_layer_in, engram_kv_cached = entry_box[0], entry_box[3]
+            entry_box[0] = entry_box[3] = None
+            if lid in cfg.engram_layer_ids:
+                from .ops.engram import engram_gate_apply
+
+                assert engram_kv_cached is not None and res_layer_in is not None
+                res_eng_leaf = res_layer_in.detach().requires_grad_(True)
+                r_eng_out = engram_gate_apply(
+                    res_eng_leaf,
+                    engram_kv_cached,
+                    self.weights[f"layers.{lid}.engram.q_weight"],
+                    self.weights[f"layers.{lid}.engram.k_weight"],
+                    eps=cfg.rms_norm_eps,
+                    token_mask=token_mask_local,
                     backend=self.backend,
                 )
-                inv_f = self._inv_freq_yarn if cfg.compress_ratios[layer_idx] > 0 else self._inv_freq_plain
-                attn_o_ng, _ = attention_layer_forward(
-                    layer_idx,
-                    x_a_ng,
-                    pos_local_clamped,
-                    positions_full,
-                    self.weights,
-                    cfg,
-                    seg_fwd_shared,
-                    inv_freq=inv_f,
-                    full_seq_len=full_len,
-                    rank=self.rank,
-                    world_size=self.world_size,
-                    lora_tensors=lora_dict,
-                    backend=self.backend,
-                    skip_kv_compress=True,
-                )
-                r_mid_ng = mhc_post(attn_o_ng, r_after_eng, post_a_ng, comb_a_ng)
-                del x_a_ng, post_a_ng, comb_a_ng, attn_o_ng
-                return r_after_eng, eng_kv, r_mid_ng, p_mid_ng
+                torch.autograd.backward([r_eng_out], [d_r_e_total])
+                assert res_eng_leaf.grad is not None
+                next_d_residual = res_eng_leaf.grad.detach()
+                del res_eng_leaf, r_eng_out, d_r_e_total, engram_kv_cached
+            else:
+                next_d_residual = d_r_e_total
+                del d_r_e_total, engram_kv_cached
+            del res_layer_in
+            g_box[0] = next_d_residual
+            g_box[1] = next_d_pre_mix
 
-            with torch.no_grad():
-                r_tmp, p_tmp = boundary[0], boundary[1]
-                del boundary
-                r_in_saved = p_in_saved = r_e_s = eng_kv_s = r_mid_s = p_mid_s = None
-                for lid in range(l_start, l_end):
-                    r_in_saved = r_tmp.detach().clone()
-                    p_in_saved = p_tmp.detach().clone()
-                    if lid < l_end - 1:
-                        r_e_s, eng_kv_s, r_mid_s, p_mid_s = _run_engram_and_attn_ng(lid, r_in_saved, p_in_saved)
-                        layer_entries.append((r_in_saved, p_in_saved, r_e_s, eng_kv_s, r_mid_s, p_mid_s))
-                        # Advance through FFN to produce next layer's entry state.
-                        x_f_ng, post_f_ng, comb_f_ng, p_tmp = mhc_pre_lagged(
-                            r_mid_s,
-                            p_mid_s,
-                            self.weights[f"layers.{lid}.hc_ffn_fn"],
-                            self.weights[f"layers.{lid}.hc_ffn_scale"],
-                            self.weights[f"layers.{lid}.hc_ffn_base"],
-                            self.weights[f"layers.{lid}.ffn_norm.weight"],
-                            rms_eps=cfg.rms_norm_eps,
-                            hc_eps=cfg.hc_eps,
-                            sinkhorn_iters=cfg.hc_sinkhorn_iters,
-                            backend=self.backend,
-                        )
-                        ffn_o_ng = moe_layer_forward(
-                            lid,
-                            x_f_ng,
-                            self.weights,
-                            cfg,
-                            rank=self.rank,
-                            world_size=self.world_size,
-                            chunk_tokens=self.moe_chunk_tokens,
-                            backend=self.backend,
-                        )
-                        r_tmp = mhc_post(ffn_o_ng, r_mid_s, post_f_ng, comb_f_ng)
-                        del x_f_ng, post_f_ng, comb_f_ng, ffn_o_ng
-                    else:
-                        layer_entries.append((r_in_saved, p_in_saved, None, None, None, None))
-                # Release replay locals immediately so cleared `layer_entries` storages free during reverse pass.
-                del r_tmp, p_tmp, r_in_saved, p_in_saved, r_e_s, eng_kv_s, r_mid_s, p_mid_s
+        if full_layer_cache:
+            for lid in range(cfg.num_hidden_layers - 1, -1, -1):
+                entry_box = full_cache_entries[lid]
+                assert entry_box is not None
+                full_cache_entries[lid] = None
+                _backward_one_layer(lid, entry_box, grad_box)
+                del entry_box
+        else:
+            for seg in range(num_segments - 1, -1, -1):
+                l_start = seg * checkpoint_segment_layers
+                l_end = l_start + checkpoint_segment_layers
+                boundary = seg_boundaries[seg]
+                assert boundary is not None
+                seg_boundaries[seg] = None
 
-            # Backpropagate layers in reverse (l_end - 1 down to l_start), one sublayer at a time.
-            for idx_in_seg in range(l_end - l_start - 1, -1, -1):
-                lid = l_start + idx_in_seg
-                res_layer_in, pre_layer_in, r_e, engram_kv_cached, res_mid_ng, pre_mid_ng = layer_entries[idx_in_seg]
-                layer_entries[idx_in_seg] = (None, None, None, None, None, None)  # free immediately
-                inv_freq = self._inv_freq_yarn if cfg.compress_ratios[lid] > 0 else self._inv_freq_plain
-
-                # Step A (no_grad): only needed for the top layer of the segment (`l_end - 1`);
-                # layers `l_start .. l_end - 2` already captured `(r_e, engram_kv, res_mid, pre_mid)` above.
-                if res_mid_ng is None:
-                    with torch.no_grad():
-                        r_e, engram_kv_cached, res_mid_ng, pre_mid_ng = _run_engram_and_attn_ng(
-                            lid, res_layer_in, pre_layer_in
-                        )
-                    # Release seg_fwd_shared immediately after top layer so popped KV caches and
-                    # active_topk_indices are freed during the rest of the segment.
-                    seg_fwd_shared = None
-
-                # Step B: FFN sublayer backward (ONLY collective: EP all_to_all_single).
-                res_mid_leaf = res_mid_ng.detach().requires_grad_(True)
-                pre_mid_leaf = pre_mid_ng.detach().requires_grad_(True)
-                x_ffn, post_f, comb_f, pre_out = mhc_pre_lagged(
-                    res_mid_leaf,
-                    pre_mid_leaf,
-                    self.weights[f"layers.{lid}.hc_ffn_fn"],
-                    self.weights[f"layers.{lid}.hc_ffn_scale"],
-                    self.weights[f"layers.{lid}.hc_ffn_base"],
-                    self.weights[f"layers.{lid}.ffn_norm.weight"],
-                    rms_eps=cfg.rms_norm_eps,
-                    hc_eps=cfg.hc_eps,
-                    sinkhorn_iters=cfg.hc_sinkhorn_iters,
-                    backend=self.backend,
-                )
-                ffn_out = moe_layer_forward(
-                    lid,
-                    x_ffn,
-                    self.weights,
-                    cfg,
-                    rank=self.rank,
-                    world_size=self.world_size,
-                    chunk_tokens=self.moe_chunk_tokens,
-                    backend=self.backend,
-                )
-                res_out = mhc_post(ffn_out, res_mid_leaf, post_f, comb_f)
-                torch.autograd.backward([res_out, pre_out], [d_residual, d_pre_mix])
-                assert res_mid_leaf.grad is not None and pre_mid_leaf.grad is not None
-                d_res_mid = res_mid_leaf.grad.detach()
-                d_pre_mid = pre_mid_leaf.grad.detach()
-                del d_residual, d_pre_mix
-                del res_mid_ng, pre_mid_ng, res_mid_leaf, pre_mid_leaf, x_ffn, post_f, comb_f, pre_out, ffn_out, res_out
-
-                # Step C: Attention sublayer backward (ONLY collective: SWA halo P2P).
-                # Detach x_attn and kv_src so SWA halo P2P and KV compressor all_reduce NEVER overlap!
-                r_e_leaf = r_e.detach().requires_grad_(True)
-                pre_in_leaf = pre_layer_in.detach().requires_grad_(True)
-                x_attn_live, post_a, comb_a, pre_mid_live = mhc_pre_lagged(
-                    r_e_leaf,
-                    pre_in_leaf,
-                    self.weights[f"layers.{lid}.hc_attn_fn"],
-                    self.weights[f"layers.{lid}.hc_attn_scale"],
-                    self.weights[f"layers.{lid}.hc_attn_base"],
-                    self.weights[f"layers.{lid}.attn_norm.weight"],
-                    rms_eps=cfg.rms_norm_eps,
-                    hc_eps=cfg.hc_eps,
-                    sinkhorn_iters=cfg.hc_sinkhorn_iters,
-                    backend=self.backend,
-                )
-                x_attn_leaf = x_attn_live.detach().requires_grad_(True)
-                kv_src = active_source_layer(lid, cfg.kv_source_layer_ids) if cfg.compress_ratios[lid] > 0 else None
-                kv_leaf = (
-                    saved_kv_caches[kv_src].detach().requires_grad_(True)
-                    if kv_src is not None
-                    else None
-                )
-                attn_bwd_shared = AttentionSharedState(
-                    kv_cache_by_source=({kv_src: kv_leaf} if (kv_src is not None and kv_leaf is not None) else {}),
+                # Entry list: [res_in_if_engram, pre_in, r_e, engram_kv, res_mid, pre_mid, y_routed].
+                layer_entries: list[list[Any] | None] = []
+                seg_fwd_shared: AttentionSharedState | None = AttentionSharedState(
+                    kv_cache_by_source=saved_kv_caches,
                     precomputed_topk_by_layer=saved_topk_by_layer,
                 )
-                attn_out, _ = attention_layer_forward(
-                    lid,
-                    x_attn_leaf,
-                    pos_local_clamped,
-                    positions_full,
-                    self.weights,
-                    cfg,
-                    attn_bwd_shared,
-                    inv_freq=inv_freq,
-                    full_seq_len=full_len,
-                    rank=self.rank,
-                    world_size=self.world_size,
-                    lora_tensors=lora_dict,
-                    backend=self.backend,
-                    skip_kv_compress=True,
-                )
-                res_mid_live = mhc_post(attn_out, r_e_leaf, post_a, comb_a)
-                torch.autograd.backward([res_mid_live, pre_mid_live], [d_res_mid, d_pre_mid])
-                assert x_attn_leaf.grad is not None and r_e_leaf.grad is not None
-                dx_attn = x_attn_leaf.grad.detach()
-                del d_res_mid, d_pre_mid
 
-                # Accumulate dKV_indexed for active KV source layer.
-                if kv_src is not None and kv_leaf is not None and kv_leaf.grad is not None:
-                    g_kv = kv_leaf.grad.detach().float()
-                    if kv_src in dkv_source_acc:
-                        dkv_source_acc[kv_src].add_(g_kv)
-                    else:
-                        dkv_source_acc[kv_src] = g_kv
-                del attn_out, res_mid_live, pre_mid_live, post_a, comb_a, attn_bwd_shared, kv_leaf
+                with torch.no_grad():
+                    r_tmp, p_tmp = boundary[0], boundary[1]
+                    del boundary
+                    r_in_saved = p_in_saved = r_e_s = eng_kv_s = r_mid_s = p_mid_s = y_r_s = None
+                    for lid in range(l_start, l_end):
+                        r_in_saved = r_tmp.detach()
+                        p_in_saved = p_tmp.detach()
+                        if lid < l_end - 1:
+                            assert seg_fwd_shared is not None
+                            r_e_s, eng_kv_s, r_mid_s, p_mid_s = _run_engram_and_attn_with_shared(
+                                lid, r_in_saved, p_in_saved, seg_fwd_shared, skip_kv_comp=True
+                            )
+                            x_f_ng, post_f_ng, comb_f_ng, p_tmp = mhc_pre_lagged(
+                                r_mid_s,
+                                p_mid_s,
+                                self.weights[f"layers.{lid}.hc_ffn_fn"],
+                                self.weights[f"layers.{lid}.hc_ffn_scale"],
+                                self.weights[f"layers.{lid}.hc_ffn_base"],
+                                self.weights[f"layers.{lid}.ffn_norm.weight"],
+                                rms_eps=cfg.rms_norm_eps,
+                                hc_eps=cfg.hc_eps,
+                                sinkhorn_iters=cfg.hc_sinkhorn_iters,
+                                backend=self.backend,
+                            )
+                            p1_yr = phase1_y_routed[lid]
+                            phase1_y_routed[lid] = None
+                            if p1_yr is not None:
+                                ffn_o_ng = moe_layer_forward(
+                                    lid,
+                                    x_f_ng,
+                                    self.weights,
+                                    cfg,
+                                    rank=self.rank,
+                                    world_size=self.world_size,
+                                    chunk_tokens=self.moe_chunk_tokens,
+                                    backend=self.backend,
+                                    cached_routed_out=p1_yr,
+                                )
+                                y_r_s = p1_yr
+                            else:
+                                ffn_o_ng, y_r_s = moe_layer_forward(
+                                    lid,
+                                    x_f_ng,
+                                    self.weights,
+                                    cfg,
+                                    rank=self.rank,
+                                    world_size=self.world_size,
+                                    chunk_tokens=self.moe_chunk_tokens,
+                                    backend=self.backend,
+                                    return_routed=True,
+                                )
+                            r_keep = r_in_saved if (lid in cfg.engram_layer_ids) else None
+                            layer_entries.append([r_keep, p_in_saved, r_e_s, eng_kv_s, r_mid_s, p_mid_s, y_r_s])
+                            r_tmp = mhc_post(ffn_o_ng, r_mid_s, post_f_ng, comb_f_ng)
+                            del x_f_ng, post_f_ng, comb_f_ng, ffn_o_ng, p1_yr, r_keep
+                        else:
+                            top_yr = phase1_y_routed[lid]
+                            phase1_y_routed[lid] = None
+                            layer_entries.append([r_in_saved, p_in_saved, None, None, None, None, top_yr])
+                            del top_yr
+                    del r_tmp, p_tmp, r_in_saved, p_in_saved, r_e_s, eng_kv_s, r_mid_s, p_mid_s, y_r_s
 
-                # Step D: KV compressor backward (ONLY on KV source layers; ONLY collective: single all_reduce).
-                if lid in cfg.kv_source_layer_ids:
-                    if lid in dkv_source_acc:
-                        x_comp_leaf = x_attn_live.detach().requires_grad_(True)
-                        kv_comp_live, _, _ = compute_compressed_kv_for_source(
-                            lid,
-                            x_comp_leaf,
-                            positions_full,
-                            self.weights,
-                            cfg,
-                            inv_freq=inv_freq,
-                            full_seq_len=full_len,
-                            rank=self.rank,
-                            world_size=self.world_size,
-                        )
-                        dkv_total = dkv_source_acc.pop(lid).to(kv_comp_live.dtype)
-                        torch.autograd.backward([kv_comp_live], [dkv_total])
-                        assert x_comp_leaf.grad is not None
-                        dx_attn = (dx_attn.float() + x_comp_leaf.grad.detach().float()).to(dx_attn.dtype)
-                        del x_comp_leaf, kv_comp_live, dkv_total
-                    saved_kv_caches.pop(lid, None)
+                for idx_in_seg in range(l_end - l_start - 1, -1, -1):
+                    lid = l_start + idx_in_seg
+                    entry_box = layer_entries[idx_in_seg]
+                    assert entry_box is not None
+                    layer_entries[idx_in_seg] = None
 
-                # Step E: Backprop dx_attn through mhc_pre_lagged (pure local, 0 collectives).
-                torch.autograd.backward([x_attn_live], [dx_attn])
-                assert r_e_leaf.grad is not None and pre_in_leaf.grad is not None
-                d_r_e_total = r_e_leaf.grad.detach()
-                d_pre_mix = pre_in_leaf.grad.detach()
-                del x_attn_live, x_attn_leaf, dx_attn, r_e_leaf, pre_in_leaf, r_e
+                    if entry_box[4] is None:
+                        assert seg_fwd_shared is not None and entry_box[0] is not None
+                        with torch.no_grad():
+                            r_e_top, eng_kv_top, res_mid_top, pre_mid_top = _run_engram_and_attn_with_shared(
+                                lid, entry_box[0], entry_box[1], seg_fwd_shared, skip_kv_comp=True
+                            )
+                        entry_box[2] = r_e_top
+                        entry_box[3] = eng_kv_top
+                        entry_box[4] = res_mid_top
+                        entry_box[5] = pre_mid_top
+                        del r_e_top, eng_kv_top, res_mid_top, pre_mid_top
+                        if lid not in cfg.engram_layer_ids:
+                            entry_box[0] = None
+                        seg_fwd_shared = None
 
-                # Step F: EngramGate backward reusing `engram_kv_cached` (0 collectives!).
-                if lid in cfg.engram_layer_ids:
-                    from .ops.engram import engram_gate_apply
-
-                    assert engram_kv_cached is not None
-                    res_eng_leaf = res_layer_in.detach().requires_grad_(True)
-                    r_eng_out = engram_gate_apply(
-                        res_eng_leaf,
-                        engram_kv_cached,
-                        self.weights[f"layers.{lid}.engram.q_weight"],
-                        self.weights[f"layers.{lid}.engram.k_weight"],
-                        eps=cfg.rms_norm_eps,
-                        token_mask=token_mask_local,
-                        backend=self.backend,
-                    )
-                    torch.autograd.backward([r_eng_out], [d_r_e_total])
-                    assert res_eng_leaf.grad is not None
-                    d_residual = res_eng_leaf.grad.detach()
-                    del res_eng_leaf, r_eng_out, d_r_e_total, engram_kv_cached
-                else:
-                    d_residual = d_r_e_total
-                    del d_r_e_total, engram_kv_cached
-                del res_layer_in, pre_layer_in
-            layer_entries.clear()
+                    _backward_one_layer(lid, entry_box, grad_box)
+                    del entry_box
+                layer_entries.clear()
+        grad_box.clear()
 
         return mean_nll.detach(), nll_sum, w_sum
 
@@ -1350,9 +1627,13 @@ class DeepSeekV41Model:
         Follows tinker-ai-skill shifting: position `t` predicts `input_ids[t + 1]` weighted by
         `loss_weights[t + 1]` for `t in 0 .. T - 2`.
         """
-        full_len = input_ids.shape[0]
+        full_len = int(input_ids.shape[0])
         if full_len < 2:
             raise ValueError(f"sequence must have >= 2 tokens for next-token loss, got {full_len}")
+
+        input_ids, loss_weights, engram_hashes_by_layer = self._trim_trailing_exact_zero_loss(
+            input_ids, loss_weights, engram_hashes_by_layer
+        )
 
         hidden_local = self.forward_hidden(
             input_ids, engram_hashes_by_layer=engram_hashes_by_layer

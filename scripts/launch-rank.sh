@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# launch-rank.sh - launch one dsv41-train rank inside spark-ds41f:1120 on a DGX Spark
+# launch-rank.sh - launch one dsv41-train rank inside spark-ds41f:1214 on a DGX Spark
 # using the dual-rail ConnectX-7 RoCE v2 (GID 3) NCCL profile.
 #
 # Usage:
@@ -17,10 +17,10 @@ WORLD_SIZE=${WORLD_SIZE:-8}
 MASTER_ADDR=${MASTER_ADDR:-10.30.0.1}
 MASTER_PORT=${MASTER_PORT:-29500}
 NAME=${NAME:-dsv41-train}
-IMAGE=${IMAGE:-spark-ds41f:1120}
-MODEL_DIR=${MODEL_DIR:-/var/tmp/models/DeepSeek-V4.1-Flash-1017}
+IMAGE=${IMAGE:-spark-ds41f:1214}
+MODEL_DIR=${MODEL_DIR:-/var/tmp/models/DeepSeek-V4.1-Flash-1214}
 TRAIN_DIR=${TRAIN_DIR:-$HOME/dsv41-train}
-CACHE_DIR=${CACHE_DIR:-$HOME/dsv41-vllm/cache}
+CACHE_DIR=${CACHE_DIR:-$HOME/dsv41-train-cache-1214}
 RUNS_DIR=${RUNS_DIR:-$HOME/dsv41-train-runs}
 
 mkdir -p "$CACHE_DIR" "$RUNS_DIR"
@@ -45,6 +45,7 @@ docker run -d \
   --env CUDA_CACHE_MAXSIZE=4294967296 \
   --env CUDA_CACHE_PATH=/cache/spark-ds41f/jit/nv-compute \
   --env CUDA_DEVICE_MAX_CONNECTIONS=32 \
+  --env DSV41_MODEL_NAME="$(basename "$MODEL_DIR")" \
   --env DO_NOT_TRACK=1 \
   --env GLOO_SOCKET_IFNAME=enp1s0f0np0 \
   --env HF_HOME=/cache/huggingface \

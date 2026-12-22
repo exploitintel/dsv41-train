@@ -14,6 +14,7 @@ from .gate1 import run_gate1
 from .gate2 import run_gate2
 from .gate3 import run_gate3
 from .loader import build_load_plan, load_rank_weights
+from .peft_io import infer_base_model_name
 from .sharding import lora_target_map
 from .trainer import run_training
 
@@ -39,7 +40,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         model_cfg, train_attn=train_cfg.train_attn, train_unembed=train_cfg.train_unembed
     )
     out = {
-        "model": "DeepSeek-V4.1-Flash-1017",
+        "model": infer_base_model_name(args.model_dir),
         "lora_target_tensors": len(targets),
         "lora_adapter_tensors": 2 * len(targets),
         "memory_plan": est.to_dict(),
@@ -191,6 +192,7 @@ def _cmd_gate2(args: argparse.Namespace) -> int:
             model_dir=args.model_dir,
             seq_len=args.seq_len,
             checkpoint_segment_layers=args.checkpoint_segment_layers,
+            adaptive_checkpointing=not args.no_adaptive_checkpointing,
             backend=args.backend,
             lora_rank=args.lora_rank,
             lora_alpha=args.lora_alpha,
@@ -211,6 +213,7 @@ def _cmd_gate3(args: argparse.Namespace) -> int:
             model_dir=args.model_dir,
             seq_len=args.seq_len,
             checkpoint_segment_layers=args.checkpoint_segment_layers,
+            adaptive_checkpointing=not args.no_adaptive_checkpointing,
             backend=args.backend,
             lora_rank=args.lora_rank,
             lora_alpha=args.lora_alpha,
@@ -241,6 +244,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
             loss_weighting=args.loss_weighting,
             max_grad_norm=args.max_grad_norm,
             checkpoint_segment_layers=args.checkpoint_segment_layers,
+            adaptive_checkpointing=not args.no_adaptive_checkpointing,
             moe_chunk_tokens=args.moe_chunk_tokens,
             ce_chunk_tokens=args.ce_chunk_tokens,
             seed=args.seed,
@@ -286,7 +290,7 @@ def _cmd_merge(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="dsv41-train", description="DeepSeek-V4.1-Flash-1017 local LoRA trainer")
+    ap = argparse.ArgumentParser(prog="dsv41-train", description="DeepSeek-V4.1-Flash local LoRA trainer")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_plan = sub.add_parser("plan", help="Check EP/VP alignment and 256K unified-memory plan (no GPU)")
@@ -311,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_smoke.add_argument("--render", action="store_true", help="Render every row via tinker-cookbook")
     p_smoke.set_defaults(func=_cmd_smoke_test)
 
-    p_g0 = sub.add_parser("gate0", help="Run Gate 0: 8-Spark NCCL fabric check + sharded 1017 load")
+    p_g0 = sub.add_parser("gate0", help="Run Gate 0: 8-Spark NCCL fabric check + sharded checkpoint load")
     p_g0.add_argument("--model-dir", type=Path, required=True)
     p_g0.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     p_g0.add_argument("--skip-load", action="store_true", help="Run NCCL fabric check only")
@@ -337,12 +341,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_g1.add_argument("--timeout-s", type=int, default=600)
     p_g1.set_defaults(func=_cmd_gate1)
 
-    p_g2 = sub.add_parser("gate2", help="Run Gate 2: segment-checkpointed vs uncheckpointed gradient parity")
+    p_g2 = sub.add_parser("gate2", help="Run Gate 2: segment and adaptive checkpointed vs uncheckpointed gradient parity")
     p_g2.add_argument("--model-dir", type=Path, required=True)
     p_g2.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     p_g2.add_argument("--backend", choices=["torch_ref", "sm121"], default="sm121")
     p_g2.add_argument("--seq-len", type=int, default=1_024)
     p_g2.add_argument("--checkpoint-segment-layers", type=int, default=4)
+    p_g2.add_argument("--no-adaptive-checkpointing", action="store_true")
     p_g2.add_argument("--lora-rank", type=int, default=32)
     p_g2.add_argument("--lora-alpha", type=float, default=64.0)
     p_g2.add_argument("--min-cosine", type=float, default=0.995)
@@ -356,6 +361,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_g3.add_argument("--backend", choices=["torch_ref", "sm121"], default="sm121")
     p_g3.add_argument("--seq-len", type=int, default=243_042)
     p_g3.add_argument("--checkpoint-segment-layers", type=int, default=4)
+    p_g3.add_argument("--no-adaptive-checkpointing", action="store_true")
     p_g3.add_argument("--lora-rank", type=int, default=32)
     p_g3.add_argument("--lora-alpha", type=float, default=64.0)
     p_g3.add_argument("--max-mem-gib", type=float, default=110.0)
@@ -394,6 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--save-every", type=int, default=20)
     p_tr.add_argument("--max-steps", type=int, default=None)
     p_tr.add_argument("--checkpoint-segment-layers", type=int, default=4)
+    p_tr.add_argument("--no-adaptive-checkpointing", action="store_true")
     p_tr.add_argument("--moe-chunk-tokens", type=int, default=8_192)
     p_tr.add_argument("--ce-chunk-tokens", type=int, default=4_096)
     p_tr.add_argument("--seed", type=int, default=0)
@@ -404,7 +411,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--timeout-s", type=int, default=1800)
     p_tr.set_defaults(func=_cmd_train)
 
-    p_mg = sub.add_parser("merge", help="Merge a flat PEFT adapter onto a 1017 checkpoint with MXFP8 requantization")
+    p_mg = sub.add_parser("merge", help="Merge a flat PEFT adapter onto a base checkpoint with MXFP8 requantization")
     p_mg.add_argument("--base-dir", type=Path, required=True)
     p_mg.add_argument("--adapter-dir", type=Path, required=True)
     p_mg.add_argument("--output-dir", type=Path, required=True)

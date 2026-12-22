@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-DEFAULT_MODEL_PREFIX = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+DEFAULT_MODEL_PREFIX = "deepseek-ai/DeepSeek-V4.1-Flash-"
 DEFAULT_RENDERER = "deepseekv4_1"
 
 STABLE_PROVENANCE_KEYS = (

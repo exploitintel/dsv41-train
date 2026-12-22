@@ -31,6 +31,7 @@ from .loader import (
 from .model import DeepSeekV41Model, LoRAAdapter
 from .peft_io import (
     export_peft_adapter,
+    infer_base_model_name,
     load_training_checkpoint,
     save_training_checkpoint,
 )
@@ -575,6 +576,7 @@ def run_training(
         allow_synthetic_engram=allow_synthetic_engram,
         moe_chunk_tokens=train_cfg.moe_chunk_tokens,
         ce_chunk_tokens=train_cfg.ce_chunk_tokens,
+        available_gib=train_cfg.available_gib_per_node,
     )
 
     # Optional W&B logging on rank 0 only.
@@ -759,6 +761,7 @@ def run_training(
                     ids_t,
                     w_t,
                     checkpoint_segment_layers=train_cfg.checkpoint_segment_layers,
+                    adaptive_checkpointing=train_cfg.adaptive_checkpointing,
                     loss_scale=loss_scale,
                 )
                 row_s = time.monotonic() - t_row
@@ -946,6 +949,7 @@ def run_training(
                 train_cfg=train_cfg,
                 rank=ctx.rank,
                 world_size=ctx.world_size,
+                base_model_name=infer_base_model_name(model_dir),
                 generation=ckpt_gen,
                 applied_updates=applied_updates,
                 warmup_steps=warmup_steps,
@@ -992,6 +996,7 @@ def run_training(
             train_cfg=train_cfg,
             rank=ctx.rank,
             world_size=ctx.world_size,
+            base_model_name=infer_base_model_name(model_dir),
             generation=final_gen,
             applied_updates=applied_updates,
             warmup_steps=warmup_steps,
