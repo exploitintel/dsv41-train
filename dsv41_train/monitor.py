@@ -36,7 +36,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .dataset_tools import check_dataset, inspect_dataset_row
+from .dataset_tools import _companion_chat_path, check_dataset, inspect_dataset_row
 
 # Default 8-Spark placeholder topology (RFC 5737 TEST-NET-1); override via --nodes-file or DSV41_NODES_JSON.
 SPARK_NODES: tuple[dict[str, Any], ...] = (
@@ -205,6 +205,13 @@ def _read_json(path: Path | None) -> dict[str, Any] | None:
         return None
 
 
+def _is_confined_file(cand: Path, allowed_parent: Path) -> bool:
+    try:
+        return cand.is_file() and cand.resolve().parent == allowed_parent.resolve()
+    except OSError:
+        return False
+
+
 def _tail_logs(
     run_dir: Path,
     *,
@@ -230,8 +237,13 @@ def _tail_logs(
         except (OSError, subprocess.SubprocessError):
             pass
 
-    for log_name in ("launcher.log", "train.log"):
-        launcher_log = run_dir / log_name
+    log_candidates = [run_dir / "launcher.log", run_dir / "train.log"]
+    if _SAFE_RUN_NAME_RE.match(run_dir.name):
+        sib_log = run_dir.parent / f"{run_dir.name}.launcher.log"
+        if _is_confined_file(sib_log, run_dir.parent):
+            log_candidates.append(sib_log)
+
+    for launcher_log in log_candidates:
         if launcher_log.is_file():
             try:
                 with launcher_log.open("rb") as f:
@@ -446,13 +458,6 @@ def _list_checkpoints(run_dir: Path, metrics: list[dict[str, Any]] | None = None
     return items
 
 
-def _is_confined_file(cand: Path, allowed_parent: Path) -> bool:
-    try:
-        return cand.is_file() and cand.resolve().parent == allowed_parent.resolve()
-    except OSError:
-        return False
-
-
 def _discover_dataset_files(
     *,
     dataset_dir: Path | None,
@@ -608,6 +613,8 @@ class ClusterMonitorState:
         label = "Reference"
         if self.reference_metrics is not None:
             stem = self.reference_metrics.stem
+            if stem.endswith(".metrics"):
+                stem = stem[: -len(".metrics")]
             if stem and stem not in ("metrics", "reference"):
                 label = stem[:28]
         return parse_reference_metrics(rows, label=label)
@@ -803,6 +810,131 @@ class ClusterMonitorState:
             runs_root=self.runs_root,
             progress=progress,
         )
+        # Backfill `total_tokens_planned` and token-exact ETA for active pre-v0.3.0 `progress.json` runs
+        # when a companion `<name>.report.json` or matching-epoch reference total_tokens is available.
+        if isinstance(progress, dict) and progress.get("total_tokens_planned") is None:
+            inferred_planned: int | None = None
+            raw_ep = progress.get("epochs")
+            epochs_int = raw_ep if (isinstance(raw_ep, int) and not isinstance(raw_ep, bool) and raw_ep >= 1) else 2
+            spe_cfg = progress.get("steps_per_epoch")
+            tot_cfg = progress.get("total_steps")
+            is_truncated_max_steps = (
+                isinstance(spe_cfg, int)
+                and not isinstance(spe_cfg, bool)
+                and spe_cfg > 0
+                and isinstance(tot_cfg, int)
+                and not isinstance(tot_cfg, bool)
+                and tot_cfg > 0
+                and tot_cfg != spe_cfg * epochs_int
+            )
+            if tr_ds is not None and not is_truncated_max_steps:
+                ds_parent = tr_ds.parent
+                stem_prefix = tr_ds.name
+                for suf in (".train.tokens.jsonl", ".train.jsonl"):
+                    if stem_prefix.endswith(suf):
+                        rep_cand = ds_parent / f"{stem_prefix[:-len(suf)]}.report.json"
+                        if _is_confined_file(rep_cand, ds_parent):
+                            rep_obj = _read_json(rep_cand) or {}
+                            tr_tok_rep = (rep_obj.get("tokens_by_split") or {}).get("train")
+                            if (
+                                isinstance(tr_tok_rep, int)
+                                and not isinstance(tr_tok_rep, bool)
+                                and tr_tok_rep > 0
+                            ):
+                                inferred_planned = tr_tok_rep * epochs_int
+                        break
+            if inferred_planned is None and reference and isinstance(reference.get("total_tokens"), int):
+                ref_steps = reference.get("total_steps") or 0
+                cur_steps = progress.get("total_steps") or 0
+                if ref_steps > 0 and ref_steps == cur_steps and reference["total_tokens"] > 0:
+                    inferred_planned = int(reference["total_tokens"])
+            if inferred_planned is not None and inferred_planned > 0:
+                progress = dict(progress)
+                progress["total_tokens_planned"] = inferred_planned
+                if progress.get("phase") == "training":
+                    tps_raw = progress.get("tokens_per_s")
+                    cum_raw = progress.get("cumulative_tokens")
+                    done_train_steps = [
+                        int(m["step"])
+                        for m in metrics
+                        if isinstance(m.get("step"), int)
+                        and not isinstance(m.get("step"), bool)
+                        and int(m["step"]) > 0
+                        and _has_train_metric(m)
+                    ]
+                    last_done_step = max(done_train_steps, default=0)
+                    metrics_tok = sum(
+                        int(m["tokens"])
+                        for m in metrics
+                        if isinstance(m.get("step"), int)
+                        and not isinstance(m.get("step"), bool)
+                        and int(m["step"]) > 0
+                        and isinstance(m.get("tokens"), int)
+                        and not isinstance(m.get("tokens"), bool)
+                    )
+                    recent_rows = progress.get("recent_rows")
+                    in_step_tok = (
+                        sum(
+                            int(r.get("seq_len") or 0)
+                            for r in recent_rows
+                            if isinstance(r, dict)
+                            and isinstance(r.get("step"), int)
+                            and int(r["step"]) > last_done_step
+                        )
+                        if isinstance(recent_rows, list)
+                        else 0
+                    )
+                    raw_cum_f = (
+                        float(cum_raw)
+                        if (isinstance(cum_raw, (int, float)) and not isinstance(cum_raw, bool))
+                        else 0.0
+                    )
+                    eff_cum = max(raw_cum_f, float(metrics_tok + in_step_tok))
+                    if (
+                        isinstance(tps_raw, (int, float))
+                        and not isinstance(tps_raw, bool)
+                        and tps_raw > 0
+                        and eff_cum > 0
+                    ):
+                        rem_tok = max(0.0, float(inferred_planned) - eff_cum)
+                        t_eta = rem_tok / float(tps_raw)
+                        progress["train_eta_s"] = round(t_eta, 1)
+                        # Add remaining periodic/final validation duration if observed in metrics.
+                        eval_times = [
+                            float(m["eval_s"])
+                            for m in metrics
+                            if isinstance(m.get("eval_s"), (int, float))
+                            and not isinstance(m.get("eval_s"), bool)
+                            and float(m["eval_s"]) > 0
+                        ]
+                        per_ev = eval_times[-1] if eval_times else 0.0
+                        eval_steps = sorted(
+                            int(m["step"])
+                            for m in metrics
+                            if isinstance(m.get("step"), int)
+                            and not isinstance(m.get("step"), bool)
+                            and m.get("test/nll") is not None
+                        )
+                        cur_s = int(progress.get("step") or 0)
+                        tot_s = int(progress.get("total_steps") or 0)
+                        first_eval_s = max(1, cur_s, last_done_step + 1)
+                        has_val = bool((progress.get("num_val_rows") or 0) > 0 or eval_steps)
+                        rem_ev = 0
+                        if has_val and tot_s > 0 and first_eval_s <= tot_s:
+                            ev_every = progress.get("eval_every")
+                            if not (isinstance(ev_every, int) and not isinstance(ev_every, bool) and ev_every > 0) and len(eval_steps) >= 2:
+                                diffs = [b - a for a, b in zip(eval_steps, eval_steps[1:]) if b > a]
+                                if diffs:
+                                    ev_every = diffs[-1]
+                            if isinstance(ev_every, int) and not isinstance(ev_every, bool) and ev_every > 0:
+                                rem_ev = sum(
+                                    1
+                                    for s_i in range(first_eval_s, tot_s + 1)
+                                    if (s_i % ev_every == 0) or (s_i == tot_s)
+                                )
+                            else:
+                                rem_ev = 1
+                        progress["eta_s"] = round(t_eta + rem_ev * per_ev, 1)
         return {
             "server_time": time.time(),
             "run_name": target_dir.name,
@@ -847,13 +979,21 @@ class ClusterMonitorState:
 
         tr_st = tr_path.stat()
         va_st = va_path.stat() if (va_path is not None and va_path.is_file()) else None
+        tr_comp = _companion_chat_path(tr_path)
+        va_comp = _companion_chat_path(va_path) if va_path is not None else None
+        tr_comp_st = tr_comp.stat() if tr_comp is not None else None
+        va_comp_st = va_comp.stat() if va_comp is not None else None
         key = (
             str(tr_path.resolve()),
             tr_st.st_mtime_ns,
             tr_st.st_size,
+            tr_comp_st.st_mtime_ns if tr_comp_st is not None else None,
+            tr_comp_st.st_size if tr_comp_st is not None else None,
             str(va_path.resolve()) if va_st is not None and va_path is not None else None,
             va_st.st_mtime_ns if va_st is not None else None,
             va_st.st_size if va_st is not None else None,
+            va_comp_st.st_mtime_ns if va_comp_st is not None else None,
+            va_comp_st.st_size if va_comp_st is not None else None,
             str(self.model_dir) if self.model_dir is not None else None,
             self.allow_private_ips,
             eff_bs,
@@ -964,8 +1104,18 @@ _DASHBOARD_HTML = """<!doctype html>
   }
   .wrap { max-width: 1520px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
   .header {
-    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    display: flex; flex-direction: column; gap: 11px;
     padding: 14px 18px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px;
+  }
+  .header-top {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+  }
+  .header-toolbar {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    padding-top: 10px; border-top: 1px solid rgba(35, 46, 69, 0.78);
+  }
+  .toolbar-left, .toolbar-right, .status-strip {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   }
   .title-block { display: flex; align-items: center; gap: 14px; min-width: 280px; }
   .logo {
@@ -976,22 +1126,39 @@ _DASHBOARD_HTML = """<!doctype html>
   }
   h1 { font-size: 16px; font-weight: 650; letter-spacing: -0.01em; }
   .sub { font-size: 12px; color: var(--text-dim); font-family: var(--mono); margin-top: 2px; }
-  .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .tab-bar {
     display: inline-flex; background: var(--bg-elev); border: 1px solid var(--border);
     border-radius: 8px; padding: 3px; gap: 3px;
   }
   .tab-btn {
+    display: inline-flex; align-items: center; gap: 6px;
     background: transparent; color: var(--text-dim); border: none; border-radius: 6px;
-    padding: 5px 11px; font-size: 12px; font-weight: 600; font-family: var(--mono); cursor: pointer;
+    padding: 5px 12px; font-size: 12px; font-weight: 600; font-family: var(--mono); cursor: pointer;
+    transition: color 0.15s ease, background 0.15s ease;
   }
   .tab-btn:hover { color: var(--text); }
   .tab-btn.active { background: var(--bg-subtle); color: var(--cyan); box-shadow: inset 0 0 0 1px var(--border-bright); }
-  .ctrl-select {
-    background: var(--bg-subtle); color: var(--text); border: 1px solid var(--border);
-    border-radius: 7px; padding: 5px 9px; font-size: 12px; font-family: var(--mono); cursor: pointer;
+  .tab-badge {
+    padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700;
+    background: rgba(34,197,94,0.16); color: #86efac; border: 1px solid rgba(34,197,94,0.35);
   }
-  .ctrl-select:hover { border-color: var(--border-bright); }
+  .tab-badge.bad {
+    background: rgba(239,68,68,0.16); color: #fca5a5; border-color: rgba(239,68,68,0.4);
+  }
+  .ctrl-select, .ctrl-input {
+    background-color: var(--bg-subtle); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 10px; font-size: 12px; font-family: var(--mono);
+    outline: none; transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .ctrl-select {
+    cursor: pointer; appearance: none; -webkit-appearance: none; padding-right: 26px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath fill='%2394a3b8' d='M1 1l4 4 4-4' stroke='%2394a3b8' stroke-width='1.4' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 9px center;
+  }
+  .ctrl-select:hover, .ctrl-input:hover { border-color: var(--border-bright); }
+  .ctrl-select:focus-visible, .ctrl-input:focus {
+    border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2);
+  }
   .pill {
     display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 999px;
     font-size: 12px; font-weight: 600; font-family: var(--mono); border: 1px solid var(--border);
@@ -1031,15 +1198,25 @@ _DASHBOARD_HTML = """<!doctype html>
   tr.inflight.eval td { background: rgba(167, 139, 250, 0.08); }
 
   .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
-  @media (max-width: 1020px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 1180px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @media (max-width: 560px) { .kpi-grid { grid-template-columns: 1fr; } }
   .kpi {
-    padding: 14px 18px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px;
+    min-width: 0; overflow: hidden;
+    padding: 14px 16px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px;
     display: flex; flex-direction: column; gap: 6px;
   }
-  .kpi-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-muted); font-weight: 650; }
-  .kpi-val { font-family: var(--mono); font-size: 24px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
-  .kpi-sub { font-family: var(--mono); font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .kpi-title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-muted); font-weight: 650;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .kpi-val {
+    font-family: var(--mono); font-size: 22px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .kpi-sub {
+    font-family: var(--mono); font-size: 11.5px; color: var(--text-dim); font-variant-numeric: tabular-nums;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
   .good { color: #4ade80; } .warn { color: #fbbf24; } .bad { color: #f87171; } .accent { color: var(--cyan); }
 
   .charts-grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 14px; }
@@ -1103,7 +1280,7 @@ _DASHBOARD_HTML = """<!doctype html>
     font-family: var(--mono); font-size: 11px; line-height: 1.5; color: #cbd5e1;
     height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word;
   }
-  .ckpt-list { display: flex; flex-direction: column; gap: 6px; max-height: 155px; overflow-y: auto; }
+  .ckpt-list { display: flex; flex-direction: column; gap: 6px; max-height: 195px; overflow-y: auto; }
   .ckpt-item {
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
     padding: 6px 10px; border-radius: 7px; background: var(--bg-elev); border: 1px solid var(--border);
@@ -1121,31 +1298,63 @@ _DASHBOARD_HTML = """<!doctype html>
   .mini-btn:hover { border-color: var(--border-bright); color: var(--text); }
 
   /* Dataset & Loss-Mask Studio */
-  .studio-grid { display: grid; grid-template-columns: 440px minmax(0, 1fr); gap: 14px; align-items: start; }
-  @media (max-width: 1120px) { .studio-grid { grid-template-columns: 1fr; } }
-  .hist-bars { display: flex; flex-direction: column; gap: 6px; }
-  .hist-row { display: grid; grid-template-columns: 78px minmax(0, 1fr) 48px; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11px; }
-  .row-table-box { max-height: 360px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+  .studio-grid { display: grid; grid-template-columns: 460px minmax(0, 1fr); gap: 14px; align-items: start; }
+  @media (max-width: 1140px) { .studio-grid { grid-template-columns: minmax(0, 1fr); } }
+  .explorer-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .explorer-controls > * { min-width: 0; width: 100%; }
+  .hist-bars { display: flex; flex-direction: column; gap: 5px; padding: 8px 10px; background: var(--bg-elev); border: 1px solid var(--border); border-radius: 8px; }
+  .hist-row { display: grid; grid-template-columns: 74px minmax(0, 1fr) 44px; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11px; }
+  .row-table-box { max-height: 410px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elev); }
+  .row-table-box thead th { position: sticky; top: 0; background: var(--bg-elev); z-index: 2; }
   .mask-viewer {
-    background: #070a10; border: 1px solid var(--border); border-radius: 8px; padding: 12px;
-    max-height: 620px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
+    background: #070a10; border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+    max-height: 640px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
   }
   .mask-span {
-    border-radius: 6px; padding: 8px 10px; font-family: var(--mono); font-size: 12px; line-height: 1.5;
-    white-space: pre-wrap; word-break: break-word; border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+    border-radius: 7px; padding: 9px 12px; font-family: var(--mono); font-size: 12px;
+    white-space: normal; border: 1px solid var(--border);
   }
   .mask-span.train {
-    background: rgba(34, 197, 94, 0.09); border-color: rgba(34, 197, 94, 0.38); color: #ecfdf5;
+    background: rgba(34, 197, 94, 0.075); border-color: rgba(34, 197, 94, 0.36); color: #ecfdf5;
   }
   .mask-span.masked {
-    background: rgba(15, 20, 32, 0.85); border-color: rgba(35, 46, 69, 0.7); color: #94a3b8;
+    background: rgba(15, 20, 32, 0.88); border-color: rgba(35, 46, 69, 0.72); color: #94a3b8;
   }
   .span-head {
-    display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px;
-    font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+    display: flex; justify-content: space-between; align-items: center;
+    padding-bottom: 5px; border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+    font-size: 10.5px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
   }
+  .span-tag {
+    display: inline-flex; align-items: center; gap: 6px; padding: 1px 7px; border-radius: 4px;
+  }
+  .mask-span.train .span-tag { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
+  .mask-span.masked .span-tag { background: rgba(100, 116, 139, 0.16); color: #94a3b8; border: 1px solid rgba(100, 116, 139, 0.3); }
   .mask-span.train .span-head { color: #86efac; }
   .mask-span.masked .span-head { color: #64748b; }
+  .span-body {
+    white-space: pre-wrap; word-break: break-word; line-height: 1.55; font-size: 12px;
+  }
+  .tok-special {
+    display: inline-block; padding: 0 5px; margin: 0 1px; border-radius: 4px;
+    background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.32);
+    color: #7dd3fc; font-size: 11px; font-weight: 600;
+  }
+  .tok-think-tag {
+    display: inline-block; padding: 0 5px; border-radius: 4px;
+    background: rgba(167, 139, 250, 0.18); border: 1px solid rgba(167, 139, 250, 0.38);
+    color: #ddd6fe; font-size: 11px; font-weight: 600;
+  }
+  .tok-think-body {
+    color: #c4b5fd;
+  }
+  .tok-dsml {
+    color: #fcd34d;
+  }
+  .toggle-btn.active-filter {
+    border-color: rgba(34, 197, 94, 0.5); color: #86efac; background: rgba(34, 197, 94, 0.12);
+  }
   .alert-box {
     padding: 10px 14px; border-radius: 8px; font-family: var(--mono); font-size: 12px;
     border: 1px solid rgba(239,68,68,0.45); background: rgba(239,68,68,0.1); color: #fecaca;
@@ -1158,27 +1367,39 @@ _DASHBOARD_HTML = """<!doctype html>
 <body>
 <div class="wrap">
   <header class="header">
-    <div class="title-block">
-      <div class="logo">V4.1</div>
-      <div>
-        <h1 id="run-title">DeepSeek-V4.1-Flash - DGX Spark LoRA SFT</h1>
-        <div class="sub" id="run-sub">Loading telemetry...</div>
+    <div class="header-top">
+      <div class="title-block">
+        <div class="logo">V4.1</div>
+        <div>
+          <h1 id="run-title">DeepSeek-V4.1-Flash - DGX Spark LoRA SFT</h1>
+          <div class="sub" id="run-sub">Loading telemetry...</div>
+        </div>
+      </div>
+      <div class="status-strip">
+        <span class="pill" id="phase-pill"><span class="dot pulse"></span><span id="phase-text">CONNECTING</span></span>
+        <span class="pill" id="elapsed-pill" title="Wall-clock elapsed since run start">Elapsed --</span>
+        <span class="pill" id="eta-pill" title="Token-exact remaining wall-clock estimate">ETA --</span>
+        <span class="pill" id="fresh-pill" title="Time since last progress.json update">Sync --</span>
       </div>
     </div>
-    <div class="header-right">
-      <div class="tab-bar" role="tablist">
-        <button class="tab-btn active" id="tab-btn-train" type="button">Training &amp; Cluster</button>
-        <button class="tab-btn" id="tab-btn-dataset" type="button">Dataset &amp; Loss-Mask</button>
+    <div class="header-toolbar">
+      <div class="toolbar-left">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn active" id="tab-btn-train" type="button">Training &amp; Cluster</button>
+          <button class="tab-btn" id="tab-btn-dataset" type="button">
+            <span>Dataset &amp; Loss-Mask</span>
+            <span class="tab-badge hidden" id="tab-ds-badge">PASS</span>
+          </button>
+        </div>
+        <span class="pill hidden" id="h2h-pill" title="Head-to-head comparison against active reference run"></span>
       </div>
-      <select class="ctrl-select" id="run-select" title="Switch active or historical run"></select>
-      <select class="ctrl-select" id="ref-select" title="Select reference overlay run">
-        <option value="default">Ref: Default</option>
-        <option value="none">Ref: None</option>
-      </select>
-      <span class="pill" id="phase-pill"><span class="dot pulse"></span><span id="phase-text">CONNECTING</span></span>
-      <span class="pill" id="elapsed-pill" title="Wall-clock elapsed since run start">Elapsed --</span>
-      <span class="pill" id="eta-pill" title="Token-exact remaining wall-clock estimate">ETA --</span>
-      <span class="pill" id="fresh-pill" title="Time since last progress.json update">Sync --</span>
+      <div class="toolbar-right">
+        <select class="ctrl-select" id="run-select" title="Switch active or historical run"></select>
+        <select class="ctrl-select" id="ref-select" title="Select reference overlay run">
+          <option value="default">Ref: Default</option>
+          <option value="none">Ref: None</option>
+        </select>
+      </div>
     </div>
   </header>
 
@@ -1208,14 +1429,14 @@ _DASHBOARD_HTML = """<!doctype html>
         <div class="kpi-sub" id="kpi-val-sub">Step-0 baseline: --</div>
       </div>
       <div class="kpi">
-        <div class="kpi-title">Throughput &amp; Optimization</div>
+        <div class="kpi-title">Throughput</div>
         <div class="kpi-val" id="kpi-tps">--</div>
-        <div class="kpi-sub" id="kpi-opt-sub">LR -- - grad_norm --</div>
+        <div class="kpi-sub" id="kpi-opt-sub">LR -- - gnorm --</div>
       </div>
       <div class="kpi">
-        <div class="kpi-title">Peak Node Memory &amp; GPU Power</div>
+        <div class="kpi-title">Peak CUDA &amp; Power</div>
         <div class="kpi-val" id="kpi-mem">--</div>
-        <div class="kpi-sub" id="kpi-cluster-sub">CgSwap: -- - Power: --</div>
+        <div class="kpi-sub" id="kpi-cluster-sub">Swap: -- - Power: --</div>
       </div>
     </section>
 
@@ -1335,22 +1556,22 @@ _DASHBOARD_HTML = """<!doctype html>
     <div id="ds-loaded-wrap" class="tab-view hidden">
       <section class="kpi-grid">
         <div class="kpi">
-          <div class="kpi-title">Dataset Audit Status</div>
+          <div class="kpi-title">Audit Status</div>
           <div class="kpi-val" id="ds-kpi-status">--</div>
           <div class="kpi-sub" id="ds-kpi-mode">Mode: --</div>
         </div>
         <div class="kpi">
-          <div class="kpi-title">Train Split &amp; Supervision</div>
+          <div class="kpi-title">Train Split</div>
           <div class="kpi-val accent" id="ds-kpi-train">--</div>
           <div class="kpi-sub" id="ds-kpi-train-sub">--</div>
         </div>
         <div class="kpi">
-          <div class="kpi-title">Validation &amp; Group Leakage</div>
+          <div class="kpi-title">Val &amp; Leakage</div>
           <div class="kpi-val" style="color:var(--violet)" id="ds-kpi-val">--</div>
           <div class="kpi-sub" id="ds-kpi-leak">--</div>
         </div>
         <div class="kpi">
-          <div class="kpi-title">Estimated Cluster Runtime</div>
+          <div class="kpi-title">Est. Runtime</div>
           <div class="kpi-val" id="ds-kpi-est8">--</div>
           <div class="kpi-sub" id="ds-kpi-est4">--</div>
         </div>
@@ -1362,15 +1583,24 @@ _DASHBOARD_HTML = """<!doctype html>
         <div class="panel">
           <div class="panel-head">
             <div class="panel-title">Split Explorer &amp; Length Histogram</div>
-            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-              <select class="ctrl-select" id="ds-split-select">
-                <option value="train">Split: Train</option>
-                <option value="val">Split: Val</option>
-              </select>
-              <select class="ctrl-select" id="ds-group-filter">
-                <option value="">All groups</option>
-              </select>
-            </div>
+            <span class="sub" id="ds-rows-count-lbl" style="margin:0">-- rows</span>
+          </div>
+          <div class="explorer-controls">
+            <select class="ctrl-select" id="ds-split-select">
+              <option value="train">Split: Train</option>
+              <option value="val">Split: Val</option>
+            </select>
+            <select class="ctrl-select" id="ds-group-filter">
+              <option value="">All groups</option>
+            </select>
+            <select class="ctrl-select" id="ds-sort-select">
+              <option value="index">Sort: Row #</option>
+              <option value="len_desc">Sort: Longest first</option>
+              <option value="len_asc">Sort: Shortest first</option>
+              <option value="sup_desc">Sort: Highest Sup %</option>
+              <option value="sup_asc">Sort: Lowest Sup %</option>
+            </select>
+            <input class="ctrl-input" id="ds-search-input" type="text" placeholder="Filter group / id / #..." />
           </div>
           <div class="hist-bars" id="ds-hist-bars"></div>
           <div class="row-table-box">
@@ -1395,6 +1625,7 @@ _DASHBOARD_HTML = """<!doctype html>
             <div class="legend">
               <span class="legend-item"><span class="swatch" style="background:var(--green)"></span>Supervised (w &gt; 0)</span>
               <span class="legend-item"><span class="swatch" style="background:#64748b"></span>Masked (w = 0)</span>
+              <button class="toggle-btn" id="ds-sup-only-btn" type="button">Spans: All</button>
               <button class="toggle-btn" id="ds-prev-btn" type="button">Prev</button>
               <button class="toggle-btn" id="ds-next-btn" type="button">Next</button>
               <button class="toggle-btn hidden" id="ds-full-btn" type="button">Load Full Row</button>
@@ -1420,6 +1651,10 @@ let runsCatalog = [];
 let dsOverview = null;
 let dsSplit = 'train';
 let dsGroupFilter = '';
+let dsSortMode = 'index';
+let dsSearchQuery = '';
+let dsSupOnly = false;
+let dsLastRowPayload = null;
 let dsRowIndex = 0;
 let pollSeq = 0;
 let dsOverviewSeq = 0;
@@ -1429,6 +1664,46 @@ function escHtml(v) {
   return String(v ?? '').replace(/[&<>"']/g, ch => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   }[ch]));
+}
+
+function fmtHours(h) {
+  if (h == null || !isFinite(h) || h < 0) return '--';
+  if (h === 0 || h < (1 / 60)) return '< 1m';
+  if (h < 1.0) return `~${Math.max(1, Math.round(h * 60))}m`;
+  return `~${h.toFixed(1)}h`;
+}
+
+function formatSpanHtml(rawText) {
+  let clean = String(rawText ?? '').replace(/^\\n+|\\n+$/g, '');
+  const escaped = escHtml(clean);
+  // In V4.1 templates, `<think>` sits at the tail of the masked prompt span while the supervised span
+  // opens directly with reasoning text followed by `</think>`. Highlight leading pre-`</think>` reasoning,
+  // self-contained `<think>...</think>` blocks, and trailing `<think>` tags in a single non-overlapping pass.
+  const firstOpen = escaped.indexOf('&lt;think&gt;');
+  const firstClose = escaped.indexOf('&lt;/think&gt;');
+  let head = '';
+  let rest = escaped;
+  if (firstClose !== -1 && (firstOpen === -1 || firstClose < firstOpen)) {
+    const pre = escaped.slice(0, firstClose);
+    rest = escaped.slice(firstClose + '&lt;/think&gt;'.length);
+    head = (pre ? `<span class="tok-think-body">${pre}</span>` : '') +
+      '<span class="tok-think-tag">&lt;/think&gt;</span>';
+  }
+  rest = rest.replace(/(&lt;think&gt;)([\\s\\S]*?)(?:(&lt;\\/think&gt;)|$)/g, (_m, openT, body, closeT) => {
+    const bodyHtml = body ? `<span class="tok-think-body">${body}</span>` : '';
+    const closeHtml = closeT ? `<span class="tok-think-tag">${closeT}</span>` : '';
+    return `<span class="tok-think-tag">${openT}</span>${bodyHtml}${closeHtml}`;
+  });
+  let html = head + rest;
+  // Highlight DSML tool invocations (including quoted attributes escaped as `&quot;`) and chat tool markers.
+  html = html.replace(/(&lt;\\/?(?:\\uff5c\\s*DSML\\s*\\uff5c(?:(?!&lt;|&gt;|<|>)[^\\n])*?|tool_call(?:(?!&lt;|&gt;|<|>)[^\\n])*?|tool_result)&gt;)/g,
+    m => `<span class="tok-dsml">${m}</span>`
+  );
+  // Highlight V4.1 sentence / role special tokens (<｜...｜>, <BOS>, <EOS>), excluding <｜DSML｜>.
+  html = html.replace(/(&lt;(?:\\uff5c(?!\\s*DSML\\s*\\uff5c)(?:(?!&lt;|&gt;|<|>|\\uff5c)[^\\n])+?\\uff5c|BOS|EOS)&gt;)/g,
+    m => `<span class="tok-special">${m}</span>`
+  );
+  return html;
 }
 
 function fmtDur(sec) {
@@ -1522,6 +1797,8 @@ document.getElementById('run-select').addEventListener('change', (ev) => {
   selectedRun = ev.target.value;
   syncRefSelectOptions();
   dsOverview = null;
+  dsGroupFilter = '';
+  dsRowIndex = 0;
   poll();
   if (activeTab === 'dataset') loadDatasetOverview();
 });
@@ -1989,11 +2266,16 @@ function renderCheckpoints(st) {
     box.innerHTML = '<div class="ckpt-item"><span style="color:var(--text-muted)">No checkpoints saved yet</span></div>';
     return;
   }
-  box.innerHTML = ckpts.map((c, idx) => {
+  // Show Best-Val checkpoint pinned first (if any), followed by remaining checkpoints newest-first.
+  const indexed = ckpts.map((c, idx) => ({ c, idx }));
+  const ordered = [
+    ...indexed.filter(x => x.c.is_best_val),
+    ...indexed.filter(x => !x.c.is_best_val).reverse(),
+  ];
+  box.innerHTML = ordered.map(({ c, idx }) => {
     const valPart = c.val_nll != null ? ` - val ${Number(c.val_nll).toFixed(4)}` : '';
     const sizePart = c.adapter_mb != null ? ` (${c.adapter_mb} MiB)` : '';
     const bestBadge = c.is_best_val ? ' <span class="badge-best">BEST VAL</span>' : '';
-    const relPath = c.runs_rel_path || `/runs/${st.run_name}/checkpoints/${c.name}`;
     return `
       <div class="ckpt-item${c.is_best_val ? ' best' : ''}">
         <div>
@@ -2025,26 +2307,21 @@ function renderCheckpoints(st) {
   });
 }
 
-function updateUI(st) {
-  lastState = st;
+function updateHeaderUI(st) {
   const p = st.progress || {};
   const metrics = st.metrics || [];
   const worldSize = inferWorldSize(st);
   const totalSteps = inferTotalSteps(st);
   const refLabel = (st.reference && st.reference.label) ? st.reference.label : 'Reference';
-  updateZoomBtnText(st);
 
   const trainM = metrics.filter(m => m.train_mean_nll != null && m.step > 0);
   const valM = metrics.filter(m => m['test/nll'] != null);
-  const latestTrain = trainM.length ? trainM[trainM.length - 1] : null;
   const latestVal = valM.length ? valM[valM.length - 1] : null;
-  const step0Val = valM.find(m => m.step === 0);
 
   document.getElementById('run-title').textContent = `DeepSeek-V4.1-Flash - ${st.run_name}`;
   const lw = p.loss_weighting || 'example';
   document.getElementById('run-sub').textContent =
     `${p.dataset || 'dataset'} - ${worldSize}x Spark (SP=${worldSize} EP=${worldSize} VP=${worldSize}) - LoRA r=${p.lora_rank || 32} alpha=${p.lora_alpha || 64} - bs=${p.batch_size || 4} - ${p.epochs || 2} epochs (${totalSteps} steps) - loss=${lw}`;
-  document.getElementById('th-cluster-tps').textContent = `All-${worldSize} Tok/s`;
 
   const phase = (p.phase || (metrics.length ? 'historical' : 'starting')).toUpperCase().replace(/_/g, ' ');
   const pill = document.getElementById('phase-pill');
@@ -2058,13 +2335,12 @@ function updateUI(st) {
 
   const etaPill = document.getElementById('eta-pill');
   etaPill.textContent = 'ETA ' + fmtDur(p.eta_s);
-  if (p.train_eta_s != null && p.eta_s != null) {
-    etaPill.title = `Total ETA (incl. evals): ${fmtDur(p.eta_s)} | Train-only ETA: ${fmtDur(p.train_eta_s)}`;
-  }
+  etaPill.title = (p.train_eta_s != null && p.eta_s != null)
+    ? `Total ETA (incl. evals): ${fmtDur(p.eta_s)} | Train-only ETA: ${fmtDur(p.train_eta_s)}`
+    : 'Token-exact remaining wall-clock estimate';
 
   const recent = (p.recent_rows || []).slice().reverse();
   const isEvalPhase = p.phase === 'eval_step0' || p.phase === 'eval';
-  const evalTot = p.eval_total_rows || p.num_val_rows || 0;
   const evalRow = p.eval_row || 0;
   const newestRow = recent[0];
   const trainRowInFlight = p.phase === 'training' && p.step > 0 && p.microbatch > 0 && p.current_seq_len
@@ -2087,6 +2363,75 @@ function updateUI(st) {
     const prefix = (trainRowInFlight || evalRowInFlight) ? 'Row ' : 'Updated ';
     freshPill.textContent = progAge != null ? prefix + fmtDur(progAge) : 'Live';
   }
+
+  // Head-to-head scorecard pill in toolbar when a reference run is active
+  const h2hEl = document.getElementById('h2h-pill');
+  if (st.reference && st.reference.points && st.reference.points.length && (trainM.length || valM.length)) {
+    const refByS = new Map(st.reference.points.map(x => [x.step, x]));
+    let wins = 0, compared = 0;
+    for (const tm of trainM) {
+      const rm = refByS.get(tm.step);
+      if (rm && rm.train_mean_nll != null) {
+        compared++;
+        if (tm.train_mean_nll <= rm.train_mean_nll) wins++;
+      }
+    }
+    const parts = [];
+    if (latestVal) {
+      const rv = refByS.get(latestVal.step);
+      if (rv && rv['test/nll'] != null) {
+        const vd = latestVal['test/nll'] - rv['test/nll'];
+        parts.push(`Val @${latestVal.step}: ${vd >= 0 ? '+' : ''}${vd.toFixed(4)} vs ${refLabel}`);
+      }
+    }
+    if (compared > 0) {
+      parts.push(`Steps <= ref: ${wins}/${compared} (${Math.round((wins / compared) * 100)}%)`);
+    }
+    if (parts.length) {
+      h2hEl.textContent = parts.join(' | ');
+      h2hEl.className = 'pill live';
+    } else {
+      h2hEl.className = 'pill hidden';
+    }
+  } else {
+    h2hEl.className = 'pill hidden';
+  }
+
+  const badge = document.getElementById('tab-ds-badge');
+  if (!st.has_dataset) {
+    badge.className = 'tab-badge hidden';
+  } else if (!dsOverview) {
+    badge.textContent = 'READY';
+    badge.className = 'tab-badge';
+  }
+}
+
+function updateUI(st) {
+  lastState = st;
+  updateHeaderUI(st);
+  const p = st.progress || {};
+  const metrics = st.metrics || [];
+  const worldSize = inferWorldSize(st);
+  const totalSteps = inferTotalSteps(st);
+  const refLabel = (st.reference && st.reference.label) ? st.reference.label : 'Reference';
+  updateZoomBtnText(st);
+
+  const trainM = metrics.filter(m => m.train_mean_nll != null && m.step > 0);
+  const valM = metrics.filter(m => m['test/nll'] != null);
+  const latestTrain = trainM.length ? trainM[trainM.length - 1] : null;
+  const latestVal = valM.length ? valM[valM.length - 1] : null;
+  const step0Val = valM.find(m => m.step === 0);
+
+  document.getElementById('th-cluster-tps').textContent = `All-${worldSize} Tok/s`;
+
+  const recent = (p.recent_rows || []).slice().reverse();
+  const isEvalPhase = p.phase === 'eval_step0' || p.phase === 'eval';
+  const evalTot = p.eval_total_rows || p.num_val_rows || 0;
+  const evalRow = p.eval_row || 0;
+  const newestRow = recent[0];
+  const trainRowInFlight = p.phase === 'training' && p.step > 0 && p.microbatch > 0 && p.current_seq_len
+    && !(newestRow && newestRow.step === p.step && newestRow.mb === p.microbatch);
+  const evalRowInFlight = isEvalPhase && evalRow > 0 && p.current_seq_len;
 
   const lastCompletedStep = latestTrain ? latestTrain.step : 0;
   const metricsTok = trainM.reduce((acc, m) => acc + (m.tokens || 0), 0);
@@ -2144,35 +2489,41 @@ function updateUI(st) {
     const rp = st.reference.points.find(x => x.step === latestTrain.step && x.train_mean_nll != null);
     if (rEma != null) {
       const diff = latestTrain.train_mean_nll - rEma;
-      refMatch = `${refLabel} EMA @${latestTrain.step}: ${rEma.toFixed(4)} (${diff >= 0 ? '+' : ''}${diff.toFixed(4)})`;
-      kpiTrainSubEl.title = rp
-        ? `Raw ${refLabel} step ${latestTrain.step}: ${rp.train_mean_nll.toFixed(4)}`
-        : '';
+      refMatch = `Ref EMA @${latestTrain.step}: ${rEma.toFixed(4)} (${diff >= 0 ? '+' : ''}${diff.toFixed(4)})`;
+      kpiTrainSubEl.title = `${refLabel} EMA @${latestTrain.step}: ${rEma.toFixed(4)}` +
+        (rp ? ` | Raw step ${latestTrain.step}: ${rp.train_mean_nll.toFixed(4)}` : '');
     }
   }
   kpiTrainSubEl.textContent = refMatch;
 
   document.getElementById('kpi-val-nll').textContent = latestVal ? latestVal['test/nll'].toFixed(4) : '--';
   let valSub = 'Waiting for step-0 eval...';
+  const kpiValSubEl = document.getElementById('kpi-val-sub');
+  kpiValSubEl.title = '';
   if (latestVal) {
     const refV = (st.reference && st.reference.points) ? st.reference.points.find(x => x.step === latestVal.step && x['test/nll'] != null) : null;
     if (refV) {
       const vDiff = latestVal['test/nll'] - refV['test/nll'];
-      valSub = `${refLabel} @${latestVal.step}: ${refV['test/nll'].toFixed(4)} (${vDiff >= 0 ? '+' : ''}${vDiff.toFixed(4)})`;
+      valSub = `Ref @${latestVal.step}: ${refV['test/nll'].toFixed(4)} (${vDiff >= 0 ? '+' : ''}${vDiff.toFixed(4)})`;
+      kpiValSubEl.title = `${refLabel} @step ${latestVal.step}: ${refV['test/nll'].toFixed(4)}`;
     } else if (step0Val && latestVal.step > 0) {
       const d0 = latestVal['test/nll'] - step0Val['test/nll'];
-      valSub = `Step-0: ${step0Val['test/nll'].toFixed(4)} (${d0 >= 0 ? '+' : ''}${d0.toFixed(4)} @step ${latestVal.step})`;
+      valSub = `Step-0: ${step0Val['test/nll'].toFixed(4)} (${d0 >= 0 ? '+' : ''}${d0.toFixed(4)} @${latestVal.step})`;
+      kpiValSubEl.title = valSub;
     } else {
       valSub = `Latest eval @step ${latestVal.step}`;
+      kpiValSubEl.title = valSub;
     }
   }
-  document.getElementById('kpi-val-sub').textContent = valSub;
+  kpiValSubEl.textContent = valSub;
 
   document.getElementById('kpi-tps').textContent = p.tokens_per_s ? `${fmtInt(p.tokens_per_s)} tok/s` : '--';
   const lrVal = latestTrain ? latestTrain.learning_rate : (p.learning_rate ?? p.learning_rate_init);
   const gnVal = latestTrain ? latestTrain.grad_norm : p.last_grad_norm;
-  document.getElementById('kpi-opt-sub').textContent =
-    `All-${worldSize} avg - LR ${lrVal != null ? Number(lrVal).toExponential(2) : '--'} - gnorm ${gnVal != null ? Number(gnVal).toFixed(3) : '--'}`;
+  const optSubTxt = `LR ${lrVal != null ? Number(lrVal).toExponential(2) : '--'} - gnorm ${gnVal != null ? Number(gnVal).toFixed(3) : '--'}`;
+  const kpiOptEl = document.getElementById('kpi-opt-sub');
+  kpiOptEl.textContent = optSubTxt;
+  kpiOptEl.title = `All-${worldSize} cluster throughput - ${optSubTxt}`;
 
   const cs = renderNodes(st.nodes || [], worldSize, Boolean(st.is_primary_run));
   const swapBadge = cs.maxSwap == null
@@ -2182,17 +2533,18 @@ function updateUI(st) {
   document.getElementById('mem-chart-title').textContent = hasClusterMaxCuda
     ? 'Max-Rank Peak CUDA (GiB) & Step Duration'
     : 'Rank-0 Peak CUDA (GiB) & Step Duration';
+  const kpiClusterEl = document.getElementById('kpi-cluster-sub');
   if (latestTrain && latestTrain.peak_mem_gib != null) {
     document.getElementById('kpi-mem').textContent = `${latestTrain.peak_mem_gib.toFixed(1)} / 112 GiB`;
     const hostStr = cs.maxMem > 0 ? `${cs.maxMem.toFixed(1)}/${cs.maxTotal.toFixed(0)}G` : '--';
     const scopeTag = hasClusterMaxCuda ? 'Max CUDA' : 'R0 CUDA';
-    const swapPart = cs.maxSwap != null && cs.maxSwap > 0 ? ` - CgSwap ${swapBadge}` : '';
-    document.getElementById('kpi-cluster-sub').innerHTML =
-      `${scopeTag} - Host ${hostStr}${swapPart} - ${cs.nCount}-GPU ${cs.totPwr.toFixed(0)} W`;
+    const swapPart = cs.maxSwap != null && cs.maxSwap > 0 ? ` - Swap ${swapBadge}` : '';
+    kpiClusterEl.innerHTML = `${scopeTag} - Host ${hostStr}${swapPart} - ${cs.totPwr.toFixed(0)} W`;
+    kpiClusterEl.title = `${scopeTag} | Max host RAM ${hostStr} | ${cs.nCount}-GPU total power ${cs.totPwr.toFixed(0)} W`;
   } else {
     document.getElementById('kpi-mem').textContent = cs.maxMem ? `${cs.maxMem.toFixed(1)} / ${cs.maxTotal.toFixed(0)} GiB` : '--';
-    document.getElementById('kpi-cluster-sub').innerHTML =
-      `Max node RAM - CgSwap ${swapBadge} - ${cs.nCount}-GPU ${cs.totPwr.toFixed(0)} W`;
+    kpiClusterEl.innerHTML = `Host RAM - Swap ${swapBadge} - ${cs.totPwr.toFixed(0)} W`;
+    kpiClusterEl.title = `Max node RAM | ${cs.nCount}-GPU total power ${cs.totPwr.toFixed(0)} W`;
   }
 
   renderLossChart(st);
@@ -2279,15 +2631,57 @@ document.getElementById('ds-group-filter').addEventListener('change', (ev) => {
     renderDatasetRowsTable();
   }
 });
+document.getElementById('ds-sort-select').addEventListener('change', (ev) => {
+  dsSortMode = ev.target.value;
+  const filtered = getFilteredDatasetRows();
+  if (filtered.length) {
+    dsRowIndex = filtered[0].index;
+    renderDatasetRowsTable();
+    loadDatasetRow(dsRowIndex, false);
+  } else {
+    renderDatasetRowsTable();
+  }
+});
+document.getElementById('ds-search-input').addEventListener('input', (ev) => {
+  dsSearchQuery = (ev.target.value || '').trim().toLowerCase();
+  const filtered = getFilteredDatasetRows();
+  renderDatasetRowsTable();
+  if (filtered.length && !filtered.some(r => r.index === dsRowIndex)) {
+    dsRowIndex = filtered[0].index;
+    renderDatasetRowsTable();
+    loadDatasetRow(dsRowIndex, false);
+  }
+});
+document.getElementById('ds-sup-only-btn').addEventListener('click', () => {
+  dsSupOnly = !dsSupOnly;
+  const btn = document.getElementById('ds-sup-only-btn');
+  btn.textContent = dsSupOnly ? 'Spans: Supervised Only' : 'Spans: All';
+  btn.classList.toggle('active-filter', dsSupOnly);
+  if (dsLastRowPayload) renderMaskSpans(dsLastRowPayload);
+});
 document.getElementById('ds-prev-btn').addEventListener('click', () => stepDatasetRow(-1));
 document.getElementById('ds-next-btn').addEventListener('click', () => stepDatasetRow(1));
 document.getElementById('ds-full-btn').addEventListener('click', () => loadDatasetRow(dsRowIndex, true));
 
 function getFilteredDatasetRows() {
   if (!dsOverview || !dsOverview.rows_index) return [];
-  const all = dsOverview.rows_index[dsSplit] || [];
-  if (!dsGroupFilter) return all;
-  return all.filter(r => (r.group || '') === dsGroupFilter);
+  let rows = (dsOverview.rows_index[dsSplit] || []).slice();
+  if (dsGroupFilter) {
+    rows = rows.filter(r => (r.group || '') === dsGroupFilter);
+  }
+  if (dsSearchQuery) {
+    rows = rows.filter(r =>
+      String(r.index).includes(dsSearchQuery) ||
+      String(r.group || '').toLowerCase().includes(dsSearchQuery) ||
+      String(r.id || '').toLowerCase().includes(dsSearchQuery)
+    );
+  }
+  if (dsSortMode === 'len_desc') rows.sort((a, b) => (b.seq_len || 0) - (a.seq_len || 0) || a.index - b.index);
+  else if (dsSortMode === 'len_asc') rows.sort((a, b) => (a.seq_len || 0) - (b.seq_len || 0) || a.index - b.index);
+  else if (dsSortMode === 'sup_desc') rows.sort((a, b) => (b.supervision_ratio || 0) - (a.supervision_ratio || 0) || a.index - b.index);
+  else if (dsSortMode === 'sup_asc') rows.sort((a, b) => (a.supervision_ratio || 0) - (b.supervision_ratio || 0) || a.index - b.index);
+  else rows.sort((a, b) => a.index - b.index);
+  return rows;
 }
 
 function stepDatasetRow(delta) {
@@ -2311,6 +2705,7 @@ async function loadDatasetOverview() {
     const data = await res.json();
     if (mySeq !== dsOverviewSeq) return;
     if (!res.ok || !data.available) {
+      document.getElementById('tab-ds-badge').className = 'tab-badge hidden';
       emptyPanel.classList.remove('hidden');
       wrap.classList.add('hidden');
       emptyMsg.textContent = data.hint || data.error || 'No dataset configured.';
@@ -2337,33 +2732,45 @@ function renderDatasetOverview() {
   const stEl = document.getElementById('ds-kpi-status');
   stEl.textContent = audit.status;
   stEl.className = 'kpi-val ' + (audit.status === 'PASS' ? 'good' : 'bad');
-  document.getElementById('ds-kpi-mode').textContent =
-    `${audit.token_count_mode} - ${audit.error_count} errors, ${audit.warning_count} warnings`;
+  const dsBadge = document.getElementById('tab-ds-badge');
+  dsBadge.textContent = `${audit.status} (${fmtInt(tr.rows + (va ? va.rows : 0))})`;
+  dsBadge.className = 'tab-badge' + (audit.status === 'PASS' ? '' : ' bad');
+  const modeTxt = `${audit.token_count_mode} - ${audit.error_count} err, ${audit.warning_count} warn`;
+  const modeEl = document.getElementById('ds-kpi-mode');
+  modeEl.textContent = modeTxt;
+  modeEl.title = modeTxt;
 
-  document.getElementById('ds-kpi-train').textContent = `${fmtInt(tr.rows)} rows (${fmtTok(tr.total_tokens)})`;
-  document.getElementById('ds-kpi-train-sub').textContent =
-    `Loss: ${fmtTok(tr.loss_tokens)} (${((tr.supervision_ratio || 0) * 100).toFixed(1)}%) - p50 ${fmtTok((tr.length_percentiles || {}).p50)} / max ${fmtTok((tr.length_percentiles || {}).max)}`;
+  document.getElementById('ds-kpi-train').textContent = `${fmtInt(tr.rows)} rows / ${fmtTok(tr.total_tokens)}`;
+  const trSubTxt = `${fmtTok(tr.loss_tokens)} loss (${((tr.supervision_ratio || 0) * 100).toFixed(1)}%) - p50 ${fmtTok((tr.length_percentiles || {}).p50)} / max ${fmtTok((tr.length_percentiles || {}).max)}`;
+  const trSubEl = document.getElementById('ds-kpi-train-sub');
+  trSubEl.textContent = trSubTxt;
+  trSubEl.title = trSubTxt;
 
+  const leakEl = document.getElementById('ds-kpi-leak');
   if (va) {
-    document.getElementById('ds-kpi-val').textContent = `${fmtInt(va.rows)} rows (${va.groups || 0} groups)`;
+    document.getElementById('ds-kpi-val').textContent = `${fmtInt(va.rows)} rows / ${va.groups || 0} grp`;
     const ov = (audit.group_overlap || []).length;
-    document.getElementById('ds-kpi-leak').innerHTML = ov === 0
-      ? `<span class="good">0 group overlap</span> - ${audit.cross_split_duplicates || 0} cross-split dups`
+    leakEl.innerHTML = ov === 0
+      ? `<span class="good">0 group overlap</span> - ${audit.cross_split_duplicates || 0} dups`
       : `<span class="bad">${ov} leaked groups</span>`;
+    leakEl.title = ov === 0 ? 'Zero group or duplicate leakage across train and val' : `${ov} shared groups`;
   } else {
     document.getElementById('ds-kpi-val').textContent = 'No val split';
-    document.getElementById('ds-kpi-leak').textContent = `${tr.groups || 0} train groups`;
+    leakEl.textContent = `${tr.groups || 0} train groups`;
   }
 
   const is4Spark = lastState && inferWorldSize(lastState) === 4;
+  const est4El = document.getElementById('ds-kpi-est4');
   if (is4Spark) {
-    document.getElementById('ds-kpi-est8').textContent = est.est_4_spark_hours != null ? `~${est.est_4_spark_hours}h (4 Sparks)` : '--';
-    document.getElementById('ds-kpi-est4').textContent =
-      `~${est.est_8_spark_hours ?? '--'}h (8 Sparks) - ${est.total_steps ?? '--'} steps (${est.epochs ?? 2} ep x bs=${est.batch_size ?? 4})`;
+    document.getElementById('ds-kpi-est8').textContent = `${fmtHours(est.est_4_spark_hours)} (4x Spark)`;
+    const s4 = `${fmtHours(est.est_8_spark_hours)} (8x) - ${est.total_steps ?? '--'} steps (${est.epochs ?? 2}x${est.batch_size ?? 4})`;
+    est4El.textContent = s4;
+    est4El.title = s4;
   } else {
-    document.getElementById('ds-kpi-est8').textContent = est.est_8_spark_hours != null ? `~${est.est_8_spark_hours}h (8 Sparks)` : '--';
-    document.getElementById('ds-kpi-est4').textContent =
-      `~${est.est_4_spark_hours ?? '--'}h (4 Sparks) - ${est.total_steps ?? '--'} steps (${est.epochs ?? 2} ep x bs=${est.batch_size ?? 4})`;
+    document.getElementById('ds-kpi-est8').textContent = `${fmtHours(est.est_8_spark_hours)} (8x Spark)`;
+    const s8 = `${fmtHours(est.est_4_spark_hours)} (4x) - ${est.total_steps ?? '--'} steps (${est.epochs ?? 2}x${est.batch_size ?? 4})`;
+    est4El.textContent = s8;
+    est4El.title = s8;
   }
 
   const alertsEl = document.getElementById('ds-alerts');
@@ -2401,6 +2808,9 @@ function renderDatasetSplit() {
 
   const allRows = (dsOverview.rows_index && dsOverview.rows_index[dsSplit]) || [];
   const groups = [...new Set(allRows.map(r => r.group).filter(Boolean))].sort();
+  if (dsGroupFilter && !groups.includes(dsGroupFilter)) {
+    dsGroupFilter = '';
+  }
   const grpSel = document.getElementById('ds-group-filter');
   grpSel.innerHTML = '<option value="">All groups (' + groups.length + ')</option>' +
     groups.map(g => `<option value="${escHtml(g)}">${escHtml(g)}</option>`).join('');
@@ -2420,13 +2830,16 @@ function renderDatasetSplit() {
 
 function renderDatasetRowsTable() {
   const tbody = document.getElementById('ds-rows-tbody');
+  const allSplitRows = (dsOverview && dsOverview.rows_index && dsOverview.rows_index[dsSplit]) || [];
   const filtered = getFilteredDatasetRows();
+  document.getElementById('ds-rows-count-lbl').textContent =
+    filtered.length === allSplitRows.length ? `${fmtInt(filtered.length)} rows` : `${fmtInt(filtered.length)} / ${fmtInt(allSplitRows.length)} rows`;
   if (!filtered.length) {
-    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:14px;color:var(--text-muted)">No rows in selection</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:14px;color:var(--text-muted)">No rows match filter</td></tr>';
     return;
   }
   tbody.innerHTML = filtered.slice(0, 500).map(r => `
-    <tr class="clickable${r.index === dsRowIndex ? ' selected-row' : ''}" data-row-idx="${r.index}">
+    <tr class="clickable${r.index === dsRowIndex ? ' selected-row' : ''}" data-row-idx="${r.index}" title="${escHtml(r.id ? 'id=' + r.id : '')}">
       <td>${r.index}</td>
       <td>${escHtml(r.group || '-')}</td>
       <td class="num">${fmtInt(r.seq_len)}</td>
@@ -2440,6 +2853,22 @@ function renderDatasetRowsTable() {
       loadDatasetRow(dsRowIndex, false);
     });
   });
+}
+
+function renderMaskSpans(row) {
+  const viewer = document.getElementById('ds-mask-viewer');
+  const allSpans = row.spans || [];
+  const shown = dsSupOnly ? allSpans.filter(sp => sp.trainable) : allSpans;
+  if (!shown.length) {
+    viewer.innerHTML = '<div style="padding:16px;color:var(--text-muted);font-family:var(--mono);font-size:12px">No spans match current filter.</div>';
+    return;
+  }
+  viewer.innerHTML = shown.map(sp => {
+    const isTrain = sp.trainable;
+    const rolePart = sp.role ? ` - ${sp.role}` : '';
+    const label = isTrain ? `TRAIN w=${sp.weight}${rolePart}` : `MASK w=0${rolePart}`;
+    return `<div class="mask-span ${isTrain ? 'train' : 'masked'}"><div class="span-head"><span class="span-tag">${escHtml(label)}</span><span>span #${sp.index + 1} - ${fmtInt(sp.token_count)} tok</span></div><div class="span-body">${formatSpanHtml(sp.text)}</div></div>`;
+  }).join('');
 }
 
 async function loadDatasetRow(idx, full) {
@@ -2464,6 +2893,7 @@ async function loadDatasetRow(idx, full) {
       viewer.innerHTML = '';
       return;
     }
+    dsLastRowPayload = row;
     document.getElementById('ds-row-title').textContent =
       `Loss-Mask Span Inspector - ${row.split}[${row.index}] / ${row.total_rows}`;
     const grpTag = row.group ? ` - group=${row.group}` : '';
@@ -2474,20 +2904,7 @@ async function loadDatasetRow(idx, full) {
     meta.textContent =
       `${fmtInt(row.seq_len)} tokens - ${fmtInt(row.loss_tokens)} supervised (${((row.supervision_ratio || 0) * 100).toFixed(1)}%) - ${(row.spans || []).length} spans${grpTag}${idTag}${decTag}`;
     fullBtn.classList.toggle('hidden', !row.truncated);
-
-    viewer.innerHTML = (row.spans || []).map(sp => {
-      const isTrain = sp.trainable;
-      const rolePart = sp.role ? ` - ${sp.role}` : '';
-      const label = isTrain ? `TRAIN w=${sp.weight}${rolePart}` : `MASK w=0${rolePart}`;
-      return `
-        <div class="mask-span ${isTrain ? 'train' : 'masked'}">
-          <div class="span-head">
-            <span>${escHtml(label)}</span>
-            <span>${fmtInt(sp.token_count)} tok</span>
-          </div>
-          <div>${escHtml(sp.text)}</div>
-        </div>`;
-    }).join('');
+    renderMaskSpans(row);
   } catch (err) {
     if (mySeq !== dsRowSeq) return;
     meta.textContent = 'Error loading row: ' + err;
@@ -2542,6 +2959,7 @@ async function poll() {
       updateUI(data);
     } else {
       lastState = data;
+      updateHeaderUI(data);
     }
   } catch (err) {
     console.error('monitor render error:', err);

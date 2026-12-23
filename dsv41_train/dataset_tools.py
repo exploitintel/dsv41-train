@@ -258,6 +258,20 @@ def _get_cached_lazy_split(path: Path) -> LazyJsonlSplit:
     return built
 
 
+def _companion_chat_path(tokens_path: Path) -> Path | None:
+    """Return same-directory `<prefix>.jsonl` for `<prefix>.tokens.jsonl` when confined."""
+    if not tokens_path.name.endswith(".tokens.jsonl"):
+        return None
+    base_name = tokens_path.name[: -len(".tokens.jsonl")] + ".jsonl"
+    cand = tokens_path.with_name(base_name)
+    try:
+        if cand.is_file() and cand.resolve().parent == tokens_path.resolve().parent:
+            return cand.resolve()
+    except OSError:
+        return None
+    return None
+
+
 def _estimate_text_tokens(text: str) -> int:
     if not text:
         return 0
@@ -799,6 +813,10 @@ def check_dataset(
         dup_within = 0
         by_group: dict[str, dict[str, Any]] = {}
         indexed_rows: list[dict[str, Any]] = []
+        row_tok_loss: list[tuple[int, float]] = []
+        row_valid: list[bool] = []
+        row_had_group: list[bool] = []
+        row_line_no: list[int] = []
 
         with sp_path.open("r", encoding="utf-8") as f:
             for line_no, raw_line in enumerate(f, 1):
@@ -807,18 +825,28 @@ def check_dataset(
                     continue
                 cur_idx = row_count
                 row_count += 1
+                row_line_no.append(line_no)
                 try:
                     row = json.loads(stripped)
                 except json.JSONDecodeError as exc:
                     errors.append(f"{split_name}:{line_no}: invalid JSON ({exc.msg})")
+                    row_tok_loss.append((0, 0.0))
+                    row_valid.append(False)
+                    row_had_group.append(False)
                     continue
                 if not isinstance(row, dict):
                     errors.append(f"{split_name}:{line_no}: expected JSON object, got {type(row).__name__}")
+                    row_tok_loss.append((0, 0.0))
+                    row_valid.append(False)
+                    row_had_group.append(False)
                     continue
 
                 row_fmt = "tokens" if "ids" in row else ("chat" if "messages" in row else None)
                 if row_fmt is None:
                     errors.append(f"{split_name}:{line_no}: row must contain either 'messages' or 'ids'")
+                    row_tok_loss.append((0, 0.0))
+                    row_valid.append(False)
+                    row_had_group.append(False)
                     continue
                 if split_fmt is None:
                     split_fmt = row_fmt
@@ -826,6 +854,9 @@ def check_dataset(
                     errors.append(
                         f"{split_name}:{line_no}: mixed row formats in one file ({split_fmt!r} vs {row_fmt!r})"
                     )
+                    row_tok_loss.append((0, 0.0))
+                    row_valid.append(False)
+                    row_had_group.append(False)
                     continue
 
                 if row_fmt == "tokens":
@@ -881,9 +912,63 @@ def check_dataset(
                         }
                     )
 
+                row_tok_loss.append((s_len, l_tok))
+                row_valid.append(True)
+                row_had_group.append(grp is not None)
                 lengths.append(s_len)
                 total_tok += s_len
                 total_loss += l_tok
+
+        # Enrich pre-v0.3.0 `.tokens.jsonl` splits from 1:1 row-aligned companion `.jsonl` if present.
+        needs_comp_meta = (
+            split_fmt == "tokens"
+            and row_count > 0
+            and (not all(row_had_group) or any(it["id"] is None for it in indexed_rows))
+        )
+        if needs_comp_meta:
+            comp_path = _companion_chat_path(sp_path)
+            if comp_path is not None:
+                comp_meta: list[tuple[str | None, str | None]] = []
+                try:
+                    with comp_path.open("r", encoding="utf-8") as cf:
+                        for c_line in cf:
+                            cs = c_line.strip()
+                            if not cs:
+                                continue
+                            c_obj = json.loads(cs)
+                            if not isinstance(c_obj, dict):
+                                comp_meta = []
+                                break
+                            cg = c_obj.get("group")
+                            ci = c_obj.get("id")
+                            comp_meta.append(
+                                (
+                                    str(cg).strip() if (cg is not None and str(cg).strip()) else None,
+                                    str(ci).strip() if (ci is not None and str(ci).strip()) else None,
+                                )
+                            )
+                except (OSError, ValueError, json.JSONDecodeError):
+                    comp_meta = []
+                if len(comp_meta) == row_count:
+                    idx_map = {item["index"]: item for item in indexed_rows}
+                    for r_i, ((cg_s, ci_s), (s_len_i, l_tok_i)) in enumerate(zip(comp_meta, row_tok_loss)):
+                        if not row_valid[r_i]:
+                            continue
+                        if not row_had_group[r_i] and cg_s is not None:
+                            split_groups.add(cg_s)
+                            if cg_s in holdouts:
+                                errors.append(
+                                    f"{split_name}:{row_line_no[r_i]}: holdout group {cg_s!r} leaked into {split_name}"
+                                )
+                            g_rec = by_group.setdefault(cg_s, {"rows": 0, "tokens": 0, "loss_tokens": 0.0})
+                            g_rec["rows"] += 1
+                            g_rec["tokens"] += s_len_i
+                            g_rec["loss_tokens"] = round(g_rec["loss_tokens"] + l_tok_i, 3)
+                        if r_i in idx_map:
+                            if idx_map[r_i]["group"] is None and cg_s is not None:
+                                idx_map[r_i]["group"] = cg_s
+                            if idx_map[r_i]["id"] is None and ci_s is not None:
+                                idx_map[r_i]["id"] = ci_s
 
         if split_name == "train" and row_count == 0:
             errors.append(f"train split {sp_path} contains 0 rows")
@@ -987,6 +1072,20 @@ def inspect_dataset_row(
     group = str(raw_grp).strip() if (raw_grp is not None and str(raw_grp).strip()) else None
     raw_id = row.get("id")
     row_id = str(raw_id).strip() if (raw_id is not None and str(raw_id).strip()) else None
+    if "ids" in row and (group is None or row_id is None):
+        comp_path = _companion_chat_path(path)
+        if comp_path is not None:
+            try:
+                comp_lazy = _get_cached_lazy_split(comp_path)
+                if len(comp_lazy) == total_rows:
+                    comp_row = comp_lazy.get_row(row_index)
+                    if isinstance(comp_row, dict):
+                        if group is None and comp_row.get("group") is not None and str(comp_row["group"]).strip():
+                            group = str(comp_row["group"]).strip()
+                        if row_id is None and comp_row.get("id") is not None and str(comp_row["id"]).strip():
+                            row_id = str(comp_row["id"]).strip()
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
 
     spans: list[dict[str, Any]] = []
     truncated = False
