@@ -1,6 +1,6 @@
 # Rules for agents in dsv41-train
 
-Read `README.md`, `docs/operations.md`, and `docs/architecture-spec.md` before changing code.
+Read `README.md`, `docs/dataset-guide.md`, `docs/operations.md`, and `docs/architecture-spec.md` before changing code.
 
 ## Cluster safety
 

@@ -1,14 +1,28 @@
-"""CLI entry point for dsv41-train: plan, tokenize, smoke-test, Gates 0-3, train, and merge."""
+"""CLI entry point for dsv41-train: plan, prepare-dataset, check-dataset, tokenize, smoke-test, Gates 0-3, train, and merge."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 from .config import DeepSeekV41Config, TrainConfig, estimate_memory_gib
-from .dataset import load_report, make_tinker_render_fn, run_smoke_test, tokenize_chat_jsonl
+from .dataset import (
+    load_report,
+    make_deepseek_v41_row_encoder,
+    make_tinker_render_fn,
+    run_smoke_test,
+    tokenize_chat_jsonl,
+)
+from .dataset_tools import (
+    DEFAULT_PREPARE_MODEL,
+    check_dataset,
+    inspect_dataset_row,
+    prepare_dataset,
+    render_row_mask_preview,
+)
 from .fabric import barrier, destroy_distributed, init_distributed, run_fabric_gate
 from .gate1 import run_gate1
 from .gate2 import run_gate2
@@ -62,9 +76,23 @@ def _cmd_smoke_test(args: argparse.Namespace) -> int:
     render_fn = None
     expected_rendering = None
     if args.render:
-        render_fn, expected_rendering = make_tinker_render_fn(
-            report.model, preserve_thinking=True
-        )
+        if report.rendering.get("renderer_class") == "DeepseekV41Tokenizer":
+            if args.model_dir is None:
+                print(
+                    "error: smoke-test --render on a DeepseekV41Tokenizer bundle requires --model-dir",
+                    file=sys.stderr,
+                )
+                return 2
+            enc_row = make_deepseek_v41_row_encoder(
+                args.model_dir,
+                thinking_mode=str(report.rendering.get("thinking_mode") or "thinking"),
+                train_on=str(report.rendering.get("train_on") or "all-assistant"),
+            )
+            render_fn = lambda messages, tools: enc_row({"messages": messages, "tools": tools})
+        else:
+            render_fn, expected_rendering = make_tinker_render_fn(
+                report.model, preserve_thinking=True
+            )
     summary = run_smoke_test(
         args.data_dir,
         args.name,
@@ -91,6 +119,86 @@ def _cmd_smoke_test(args: argparse.Namespace) -> int:
         print("SMOKE TEST MEMORY PLAN REFUSED", file=sys.stderr)
         return 2
     print("SMOKE TEST OK")
+    return 0
+
+
+def _parse_csv_set(raw: str | None) -> set[str]:
+    if not raw:
+        return set()
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def _cmd_check_dataset(args: argparse.Namespace) -> int:
+    if args.inspect_row is not None and args.inspect_split == "val" and args.val_jsonl is None:
+        print("error: --inspect-split val requires --val-jsonl", file=sys.stderr)
+        return 2
+    try:
+        summary = check_dataset(
+            args.train_jsonl,
+            args.val_jsonl,
+            max_seq_len=args.max_seq_len,
+            model_dir=args.model_dir,
+            thinking_mode=args.thinking_mode,
+            train_on=args.train_on,
+            holdout_groups=_parse_csv_set(args.holdout_groups),
+            allow_private_ips=args.allow_private_ips,
+            allow_secrets=args.allow_secrets,
+            batch_size=args.batch_size,
+            epochs=args.epochs,
+        )
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(summary, indent=2))
+    if args.inspect_row is not None:
+        target_path = args.val_jsonl if args.inspect_split == "val" else args.train_jsonl
+        assert target_path is not None
+        try:
+            row_info = inspect_dataset_row(
+                target_path,
+                args.inspect_row,
+                split=args.inspect_split,
+                model_dir=args.model_dir,
+                thinking_mode=args.thinking_mode,
+                train_on=args.train_on,
+                max_seq_len=args.max_seq_len,
+                allow_private_ips=args.allow_private_ips,
+                allow_secrets=args.allow_secrets,
+            )
+        except (IndexError, ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        use_color = (not args.no_color) and ("NO_COLOR" not in os.environ) and sys.stdout.isatty()
+        print()
+        print(
+            render_row_mask_preview(
+                row_info, color=use_color, max_chars=args.max_inspect_chars
+            )
+        )
+    return 0 if summary["status"] == "PASS" else 2
+
+
+def _cmd_prepare_dataset(args: argparse.Namespace) -> int:
+    summary = prepare_dataset(
+        args.input_jsonl,
+        output_dir=args.output_dir,
+        name=args.name,
+        anchors_jsonl=args.anchors_jsonl,
+        max_seq_len=args.max_seq_len,
+        chunk_tokens=args.chunk_tokens,
+        val_ratio=args.val_ratio,
+        seed=args.seed,
+        holdout_groups=_parse_csv_set(args.holdout_groups),
+        model_dir=args.model_dir,
+        model_name=args.model_name,
+        thinking_mode=args.thinking_mode,
+        train_on=args.train_on,
+        overlong=args.overlong,
+        allow_private_ips=args.allow_private_ips,
+        allow_secrets=args.allow_secrets,
+        tokenize=args.tokenize,
+    )
+    print(json.dumps(summary, indent=2))
     return 0
 
 
@@ -322,6 +430,60 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--available-gib", type=float, default=112.0)
     p_plan.set_defaults(func=_cmd_plan)
 
+    p_prep = sub.add_parser(
+        "prepare-dataset",
+        help="Chunk >240K traces at closed tool boundaries, split train/val by group with 0 leakage, and emit report",
+    )
+    p_prep.add_argument(
+        "--input-jsonl",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="One or more input chat JSONL files (messages + optional tools + optional group)",
+    )
+    p_prep.add_argument("--anchors-jsonl", type=Path, default=None, help="Optional general chat/tool anchor JSONL to mix in")
+    p_prep.add_argument("--output-dir", type=Path, required=True, help="Output directory for <name>.{train,val}.jsonl + report")
+    p_prep.add_argument("--name", required=True, help="Dataset bundle name prefix")
+    p_prep.add_argument("--max-seq-len", type=int, default=262_144)
+    p_prep.add_argument("--chunk-tokens", type=int, default=240_000, help="Target token budget per closed-tool window")
+    p_prep.add_argument("--val-ratio", type=float, default=0.10, help="Target validation token fraction in [0.0, 1.0)")
+    p_prep.add_argument("--seed", type=int, default=42)
+    p_prep.add_argument("--holdout-groups", default=None, help="Comma-separated holdout group IDs to exclude")
+    p_prep.add_argument("--model-dir", type=Path, default=None, help="Optional model/tokenizer dir for exact token counts")
+    p_prep.add_argument("--model-name", default=DEFAULT_PREPARE_MODEL)
+    p_prep.add_argument("--thinking-mode", choices=["thinking", "chat"], default="thinking")
+    p_prep.add_argument("--train-on", choices=["all-assistant", "last-assistant"], default="all-assistant")
+    p_prep.add_argument("--overlong", choices=["error", "skip"], default="error")
+    p_prep.add_argument("--allow-private-ips", action="store_true")
+    p_prep.add_argument("--allow-secrets", action="store_true")
+    p_prep.add_argument(
+        "--tokenize",
+        action="store_true",
+        help="Also emit <name>.{train,val}.tokens.jsonl (run inside spark-ds41f:1214 with --model-dir)",
+    )
+    p_prep.set_defaults(func=_cmd_prepare_dataset)
+
+    p_chk = sub.add_parser(
+        "check-dataset",
+        help="Audit chat or pre-tokenized JSONL for tool/role bugs, group leakage, secrets/IPs, and inspect loss masks",
+    )
+    p_chk.add_argument("--train-jsonl", type=Path, required=True, help="Train chat JSONL or pre-tokenized .tokens.jsonl")
+    p_chk.add_argument("--val-jsonl", type=Path, default=None, help="Optional validation JSONL")
+    p_chk.add_argument("--max-seq-len", type=int, default=262_144)
+    p_chk.add_argument("--model-dir", type=Path, default=None, help="Optional model/tokenizer dir containing tokenizer.json")
+    p_chk.add_argument("--thinking-mode", choices=["thinking", "chat"], default="thinking")
+    p_chk.add_argument("--train-on", choices=["all-assistant", "last-assistant"], default="all-assistant")
+    p_chk.add_argument("--holdout-groups", default=None, help="Comma-separated holdout group IDs that must not appear")
+    p_chk.add_argument("--allow-private-ips", action="store_true", help="Allow RFC1918 private IPv4 addresses (e.g. isolated lab nets)")
+    p_chk.add_argument("--allow-secrets", action="store_true", help="Suppress secret/token pattern errors")
+    p_chk.add_argument("--batch-size", type=int, default=4)
+    p_chk.add_argument("--epochs", type=int, default=2)
+    p_chk.add_argument("--inspect-row", type=int, default=None, help="0-indexed row to render supervised vs masked spans")
+    p_chk.add_argument("--inspect-split", choices=["train", "val"], default="train")
+    p_chk.add_argument("--max-inspect-chars", type=int, default=8_000)
+    p_chk.add_argument("--no-color", action="store_true")
+    p_chk.set_defaults(func=_cmd_check_dataset)
+
     p_tok = sub.add_parser(
         "tokenize",
         help="Convert chat messages JSONL into pre-tokenized {ids, loss_weights} JSONL inside spark-ds41f:1214",
@@ -358,10 +520,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_smoke = sub.add_parser("smoke-test", help="Verify dataset report SHA-256 hashes, provenance, and memory plan")
     p_smoke.add_argument("--data-dir", type=Path, required=True)
     p_smoke.add_argument("--name", required=True)
+    p_smoke.add_argument("--model-dir", type=Path, default=None, help="Optional checkpoint/tokenizer dir when --render is used")
     p_smoke.add_argument("--world-size", type=int, default=8)
     p_smoke.add_argument("--batch-size", type=int, default=4)
     p_smoke.add_argument("--epochs", type=int, default=2)
-    p_smoke.add_argument("--render", action="store_true", help="Render every row via tinker-cookbook when installed")
+    p_smoke.add_argument("--render", action="store_true", help="Render every row via DeepseekV41Tokenizer or tinker-cookbook")
     p_smoke.set_defaults(func=_cmd_smoke_test)
 
     p_g0 = sub.add_parser("gate0", help="Run Gate 0: NCCL fabric check + sharded checkpoint load")

@@ -44,11 +44,13 @@ switched fabric or switchless 4-node DAC ring) up to **256K context
 - `--model-dir /var/tmp/models/DeepSeek-V4.1-Flash-1214` (staged on local NVMe
   on all `WORLD_SIZE` nodes).
 - **Pre-tokenized JSONL (primary workflow):** `--train-tokens-jsonl` and
-  optional `--val-tokens-jsonl` (`{"ids": [...], "loss_weights": [...]}` per
-  line), generated inside `spark-ds41f:1214` via `python -m dsv41_train.cli tokenize`
-  using `vllm.tokenizers.deepseek_v41.DeepseekV41Tokenizer` (preserving `<think>`
-  reasoning, DSML tool calls, and control-spelling escaping). Trailing exact-zero
-  `loss_weights` positions are causally trimmed before Phase 1 forward.
+  optional `--val-tokens-jsonl` (`{"ids": [...], "loss_weights": [...], "group": "..."}` per
+  line), generated inside `spark-ds41f:1214` via `python -m dsv41_train.cli prepare-dataset --tokenize`
+  or `python -m dsv41_train.cli tokenize` using
+  `vllm.tokenizers.deepseek_v41.DeepseekV41Tokenizer` (preserving `<think>`
+  reasoning, DSML tool calls, control-spelling escaping, and optional `"group"` /
+  `"id"` provenance without altering checkpoint dataset fingerprints). Trailing
+  exact-zero `loss_weights` positions are causally trimmed before Phase 1 forward.
 - **Provenance bundle path (optional):** `--data-dir` + `--name` reading
   `<name>.train.jsonl`, `<name>.val.jsonl`, and `<name>.report.json` with
   SHA-256 split verification when `tinker_cookbook` is installed.
@@ -70,14 +72,18 @@ switched fabric or switchless 4-node DAC ring) up to **256K context
 
 ### Outputs & Live Telemetry (`--output-dir`, `/runs/<run>/`)
 - `metrics.jsonl` (strict JSON, non-finite floats sanitized to `null`): `step`,
-  `epoch`, `train_mean_nll`, `test/nll`, `learning_rate`, `grad_norm`, `tokens`,
-  `loss_tokens`, `train_step_s`, `step_s`, `eval_s`, `peak_mem_gib` (cluster-wide
-  `MAX` across ranks), `pswpin_delta`, `pswpout_delta`, `cgroup_swap_bytes`,
-  `skipped_step`, plus optional Weights & Biases logging.
+  `epoch`, `train_mean_nll`, `test/nll`, `val_nll_example`, `val_nll_token`,
+  optional `val_nll_by_group` + `val_rows_by_group` (when validation rows carry
+  `"group"`), `learning_rate`, `grad_norm`, `tokens`, `loss_tokens`,
+  `train_step_s`, `step_s`, `eval_s`, `peak_mem_gib` (cluster-wide `MAX` across
+  ranks), `pswpin_delta`, `pswpout_delta`, `cgroup_swap_bytes`, `skipped_step`,
+  plus optional Weights & Biases logging.
 - `progress.json`: atomic Rank-0 live state (`phase`, `step`, `epoch`,
   `microbatch`, `eval_row`, `current_seq_len`, `cumulative_tokens`,
-  `cumulative_rows_done`, `total_rows_planned`, `tokens_per_s`, `eta_s`,
-  `recent_rows` ring buffer) consumed by `dsv41_train/monitor.py`.
+  `total_tokens_planned`, `cumulative_rows_done`, `total_rows_planned`,
+  `tokens_per_s`, token-exact `train_eta_s` and total `eta_s` including
+  remaining scheduled validation passes, `last_val_by_group`, and `recent_rows`
+  ring buffer) consumed by `dsv41_train/monitor.py`.
 - `checkpoints/step-XXXXXX/` and `checkpoints/final/`:
   - **Rank 0 portable flat PEFT export:** `adapter_config.json` and
     `adapter_model.safetensors` (~147 MB FP32, all-gathered VP
