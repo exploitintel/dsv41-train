@@ -41,6 +41,18 @@ from .peft_io import (
 class TokenRow:
     ids: list[int]
     loss_weights: list[float]
+    group: str | None = None
+
+
+@dataclass(frozen=True)
+class ValEvalResult:
+    primary_nll: float
+    val_nll_example: float
+    val_nll_token: float
+    val_tokens: int
+    val_loss_tokens: float
+    val_nll_by_group: dict[str, float]
+    val_rows_by_group: dict[str, int]
 
 
 def linear_lr_for_step(
@@ -74,6 +86,7 @@ def _validate_token_row(
     *,
     vocab_size: int | None,
     label: str,
+    group: Any = None,
 ) -> TokenRow:
     if len(ids) < 2:
         raise ValueError(f"{label}: sequence length {len(ids)} < 2")
@@ -88,7 +101,8 @@ def _validate_token_row(
                 raise ValueError(
                     f"{label}: token id {tid} at pos {pos} out of range [0, {vocab_size - 1}]"
                 )
-    return TokenRow(ids=ids, loss_weights=weights)
+    clean_group = str(group).strip() if (group is not None and str(group).strip()) else None
+    return TokenRow(ids=ids, loss_weights=weights, group=clean_group)
 
 
 def _read_pretokenized_jsonl(
@@ -115,7 +129,11 @@ def _read_pretokenized_jsonl(
                 weights = [float(x) for x in raw_w[:max_seq_len]]
             rows.append(
                 _validate_token_row(
-                    ids, weights, vocab_size=vocab_size, label=f"{path}:{line_no}"
+                    ids,
+                    weights,
+                    vocab_size=vocab_size,
+                    label=f"{path}:{line_no}",
+                    group=obj.get("group"),
                 )
             )
     return rows
@@ -238,7 +256,11 @@ class _Rank0RowSource:
         ids = [int(x) for x in ids[: self.max_seq_len]]
         weights = [float(x) for x in weights[: self.max_seq_len]]
         return _validate_token_row(
-            ids, weights, vocab_size=self.vocab_size, label=f"train row {idx}"
+            ids,
+            weights,
+            vocab_size=self.vocab_size,
+            label=f"train row {idx}",
+            group=obj.get("group"),
         )
 
     def get_val_row(self, idx: int) -> TokenRow:
@@ -250,7 +272,11 @@ class _Rank0RowSource:
         ids = [int(x) for x in ids[: self.max_seq_len]]
         weights = [float(x) for x in weights[: self.max_seq_len]]
         return _validate_token_row(
-            ids, weights, vocab_size=self.vocab_size, label=f"val row {idx}"
+            ids,
+            weights,
+            vocab_size=self.vocab_size,
+            label=f"val row {idx}",
+            group=obj.get("group"),
         )
 
 
@@ -301,7 +327,7 @@ def _write_progress(path: Path, payload: dict[str, Any]) -> None:
         pass
 
 
-def _evaluate_val_nll(
+def _evaluate_val_details(
     ctx: DistContext,
     model: DeepSeekV41Model,
     source: _Rank0RowSource | None,
@@ -309,8 +335,8 @@ def _evaluate_val_nll(
     *,
     loss_weighting: str = "example",
     on_row: Callable[[int, int, int], None] | None = None,
-) -> float | None:
-    """Compute validation NLL across all validation rows (per-example or token-weighted)."""
+) -> ValEvalResult | None:
+    """Compute primary, example-weighted, token-weighted, and per-group validation NLL."""
     import torch
 
     if num_val_rows <= 0:
@@ -319,6 +345,12 @@ def _evaluate_val_nll(
     total_w = 0.0
     row_nll_sum = 0.0
     row_count = 0
+    val_tokens = 0
+    grp_nll_sum: dict[str, float] = {}
+    grp_row_cnt: dict[str, int] = {}
+    grp_tok_nll_sum: dict[str, float] = {}
+    grp_tok_w_sum: dict[str, float] = {}
+
     with torch.no_grad():
         for i in range(num_val_rows):
             row: TokenRow | None = None
@@ -333,22 +365,70 @@ def _evaluate_val_nll(
                 raise RuntimeError(f"validation row read failed: {row_err}")
             assert row is not None
             if on_row is not None and ctx.rank == 0:
-                on_row(i, num_val_rows, len(row.ids))
+                try:
+                    on_row(i, num_val_rows, len(row.ids))
+                except Exception as exc:
+                    print(f"warn: eval progress callback failed: {exc}", flush=True)
+            val_tokens += len(row.ids)
             ids_t = torch.tensor(row.ids, dtype=torch.int64, device=ctx.device)
             w_t = torch.tensor(row.loss_weights, dtype=torch.float32, device=ctx.device)
             mean_nll, nll_sum, w_sum = model.forward_loss(ids_t, w_t)
             if w_sum > 0.0:
+                r_nll = float(mean_nll.item())
                 total_nll += nll_sum
                 total_w += w_sum
-                row_nll_sum += float(mean_nll.item())
+                row_nll_sum += r_nll
                 row_count += 1
-    if loss_weighting == "example":
-        if row_count <= 0:
-            return None
-        return row_nll_sum / float(row_count)
-    if total_w <= 0.0:
+                if row.group:
+                    grp_nll_sum[row.group] = grp_nll_sum.get(row.group, 0.0) + r_nll
+                    grp_row_cnt[row.group] = grp_row_cnt.get(row.group, 0) + 1
+                    grp_tok_nll_sum[row.group] = grp_tok_nll_sum.get(row.group, 0.0) + nll_sum
+                    grp_tok_w_sum[row.group] = grp_tok_w_sum.get(row.group, 0.0) + w_sum
+
+    if row_count <= 0 or total_w <= 0.0:
         return None
-    return total_nll / total_w
+    val_ex = row_nll_sum / float(row_count)
+    val_tok = total_nll / total_w
+    primary = val_ex if loss_weighting == "example" else val_tok
+    if loss_weighting == "example":
+        by_group = {g: round(grp_nll_sum[g] / float(grp_row_cnt[g]), 6) for g in sorted(grp_nll_sum)}
+    else:
+        by_group = {
+            g: round(grp_tok_nll_sum[g] / grp_tok_w_sum[g], 6)
+            for g in sorted(grp_tok_nll_sum)
+            if grp_tok_w_sum[g] > 0.0
+        }
+    rows_by_group = {g: grp_row_cnt[g] for g in sorted(grp_row_cnt)}
+    return ValEvalResult(
+        primary_nll=primary,
+        val_nll_example=val_ex,
+        val_nll_token=val_tok,
+        val_tokens=val_tokens,
+        val_loss_tokens=total_w,
+        val_nll_by_group=by_group,
+        val_rows_by_group=rows_by_group,
+    )
+
+
+def _evaluate_val_nll(
+    ctx: DistContext,
+    model: DeepSeekV41Model,
+    source: _Rank0RowSource | None,
+    num_val_rows: int,
+    *,
+    loss_weighting: str = "example",
+    on_row: Callable[[int, int, int], None] | None = None,
+) -> float | None:
+    """Compute validation NLL across all validation rows (per-example or token-weighted)."""
+    res = _evaluate_val_details(
+        ctx,
+        model,
+        source,
+        num_val_rows,
+        loss_weighting=loss_weighting,
+        on_row=on_row,
+    )
+    return res.primary_nll if res is not None else None
 
 
 def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -472,6 +552,7 @@ def run_training(
         "eval_row": 0,
         "eval_total_rows": num_val_rows,
         "cumulative_tokens": 0,
+        "total_tokens_planned": None,
         "cumulative_loss_tokens": 0.0,
         "cumulative_rows_done": 0,
         "total_rows_planned": (
@@ -479,6 +560,7 @@ def run_training(
             + min(num_train_rows, (total_steps % steps_per_epoch) * train_cfg.batch_size)
         ),
         "tokens_per_s": 0.0,
+        "train_eta_s": None,
         "eta_s": None,
         "started_at": run_started_wall,
         "updated_at": run_started_wall,
@@ -615,6 +697,10 @@ def run_training(
 
     # Build deterministic flat step schedule `(epoch, [row_indices])` on rank 0.
     schedule_batches: list[tuple[int, list[int]]] = []
+    total_tokens_planned: int | None = None
+    prior_tokens_done = 0
+    prior_loss_tokens_done = 0.0
+    val_tokens_total: int | None = None
     if ctx.rank == 0 and source is not None:
         for ep in range(train_cfg.epochs):
             order = source.train_order(epoch=ep, seed=train_cfg.seed)
@@ -622,12 +708,53 @@ def run_training(
                 batch_idxs = order[s * train_cfg.batch_size : (s + 1) * train_cfg.batch_size]
                 schedule_batches.append((ep, batch_idxs))
         schedule_batches = schedule_batches[:total_steps]
+        if source._train_mem is not None:
+            tmem = source._train_mem
+            step_toks = [
+                sum(
+                    len(tmem[i].ids)
+                    for i in b_idxs
+                    if any(w > 0.0 for w in tmem[i].loss_weights[1:])
+                )
+                for _, b_idxs in schedule_batches
+            ]
+            step_loss_toks = [
+                sum(
+                    sum(float(w) for w in tmem[i].loss_weights[1:] if w > 0.0)
+                    for i in b_idxs
+                )
+                for _, b_idxs in schedule_batches
+            ]
+            total_tokens_planned = sum(step_toks)
+            prior_tokens_done = sum(step_toks[:start_step])
+            prior_loss_tokens_done = sum(step_loss_toks[:start_step])
+        if source._val_mem is not None and source._val_mem:
+            val_tokens_total = sum(len(r.ids) for r in source._val_mem)
+
+    def _count_remaining_evals(first_step_num: int) -> int:
+        if num_val_rows <= 0 or first_step_num > total_steps:
+            return 0
+        return sum(
+            1
+            for s in range(first_step_num, total_steps + 1)
+            if (eval_every > 0 and s % eval_every == 0) or s == total_steps
+        )
 
     # Step-0 validation baseline (only on fresh runs).
     step0_val_nll: float | None = None
+    step0_val_res: ValEvalResult | None = None
+    last_eval_s: float | None = None
+    last_val_by_group: dict[str, float] | None = None
     if start_step == 0 and num_val_rows > 0:
-        _publish_progress(phase="eval_step0", step=0, eval_row=0, eval_total_rows=num_val_rows)
-        step0_val_nll = _evaluate_val_nll(
+        t_eval0 = time.monotonic()
+        _publish_progress(
+            phase="eval_step0",
+            step=0,
+            eval_row=0,
+            eval_total_rows=num_val_rows,
+            total_tokens_planned=total_tokens_planned,
+        )
+        step0_val_res = _evaluate_val_details(
             ctx,
             model,
             source,
@@ -637,8 +764,24 @@ def run_training(
                 phase="eval_step0", step=0, eval_row=i + 1, eval_total_rows=n, current_seq_len=sl
             ),
         )
-        if ctx.rank == 0 and step0_val_nll is not None:
-            rec0 = {"step": 0, "epoch": 0, "test/nll": round(step0_val_nll, 6)}
+        last_eval_s = time.monotonic() - t_eval0
+        if step0_val_res is not None:
+            step0_val_nll = step0_val_res.primary_nll
+            val_tokens_total = step0_val_res.val_tokens
+            if step0_val_res.val_nll_by_group:
+                last_val_by_group = step0_val_res.val_nll_by_group
+        if ctx.rank == 0 and step0_val_res is not None and step0_val_nll is not None:
+            rec0: dict[str, Any] = {
+                "step": 0,
+                "epoch": 0,
+                "test/nll": round(step0_val_nll, 6),
+                "val_nll_example": round(step0_val_res.val_nll_example, 6),
+                "val_nll_token": round(step0_val_res.val_nll_token, 6),
+                "eval_s": round(last_eval_s, 3),
+            }
+            if step0_val_res.val_nll_by_group:
+                rec0["val_nll_by_group"] = step0_val_res.val_nll_by_group
+                rec0["val_rows_by_group"] = step0_val_res.val_rows_by_group
             _append_jsonl(metrics_path, rec0)
             print(f"[step 0/{total_steps}] val_nll={step0_val_nll:.6f}", flush=True)
             if wb_run is not None:
@@ -651,8 +794,9 @@ def run_training(
     last_val_nll = step0_val_nll
     skipped_steps = 0
     applied_updates = start_applied_updates
-    cumulative_tokens = 0
-    cumulative_loss_tokens = 0.0
+    cumulative_tokens = prior_tokens_done
+    session_tokens_done = 0
+    cumulative_loss_tokens = prior_loss_tokens_done
     total_rows_planned = (
         sum(len(b_idxs) for _, b_idxs in schedule_batches[:total_steps])
         if (ctx.rank == 0 and schedule_batches)
@@ -668,13 +812,41 @@ def run_training(
     )
     session_rows_done = 0
     cumulative_train_s = 0.0
+
+    def _compute_eta_pair(first_eval_step: int) -> tuple[float | None, float | None]:
+        if session_tokens_done <= 0:
+            return None, None
+        tps = session_tokens_done / max(cumulative_train_s, 1e-6)
+        if tps <= 0.0:
+            return None, None
+        t_eta: float | None = None
+        if total_tokens_planned is not None:
+            t_eta = max(0, total_tokens_planned - cumulative_tokens) / tps
+        elif session_rows_done > 0:
+            t_eta = (cumulative_train_s / session_rows_done) * max(
+                0, total_rows_planned - cumulative_rows_done
+            )
+        if t_eta is None:
+            return None, None
+        rem_ev = _count_remaining_evals(first_eval_step)
+        pev_s = (
+            last_eval_s
+            if last_eval_s is not None
+            else ((val_tokens_total / (2.5 * tps)) if val_tokens_total is not None else 0.0)
+        )
+        return t_eta, t_eta + rem_ev * pev_s
+
     _publish_progress(
         phase="training",
         step=start_step,
         epoch=start_step // steps_per_epoch,
+        cumulative_tokens=cumulative_tokens,
+        cumulative_loss_tokens=round(cumulative_loss_tokens, 1),
+        total_tokens_planned=total_tokens_planned,
         cumulative_rows_done=cumulative_rows_done,
         total_rows_planned=total_rows_planned,
         last_val_nll=round(step0_val_nll, 6) if step0_val_nll is not None else None,
+        last_val_by_group=last_val_by_group,
     )
     t_train_start = time.monotonic()
 
@@ -716,7 +888,7 @@ def run_training(
         row_weights = [sum(float(w) for w in r.loss_weights[1:] if w > 0.0) for r in batch_rows]
         total_w_step = sum(row_weights)
         active_rows = sum(1 for w in row_weights if w > 0.0)
-        total_tokens_step = sum(len(r.ids) for r in batch_rows)
+        total_tokens_step = sum(len(r.ids) for r, rw in zip(batch_rows, row_weights) if rw > 0.0)
 
         lora.zero_grad()
         step_nll_sum = 0.0
@@ -732,6 +904,7 @@ def run_training(
             skipped_steps += 1
             if ctx.rank == 0:
                 cumulative_rows_done += len(batch_rows)
+                session_rows_done += len(batch_rows)
                 _publish_progress(
                     phase="training",
                     step=step_idx + 1,
@@ -743,6 +916,7 @@ def run_training(
                 if rw_sum <= 0.0:
                     if ctx.rank == 0:
                         cumulative_rows_done += 1
+                        session_rows_done += 1
                         _publish_progress(
                             phase="training",
                             step=step_idx + 1,
@@ -782,13 +956,13 @@ def run_training(
                 step_active_rows += 1
                 if ctx.rank == 0:
                     cumulative_tokens += len(r.ids)
+                    session_tokens_done += len(r.ids)
                     cumulative_loss_tokens += w_sum
                     cumulative_rows_done += 1
                     session_rows_done += 1
                     cumulative_train_s += row_s
-                    tok_per_s = cumulative_tokens / max(cumulative_train_s, 1e-6)
-                    rem_rows = max(0, total_rows_planned - cumulative_rows_done)
-                    eta_s = (cumulative_train_s / session_rows_done) * rem_rows if session_rows_done > 0 else None
+                    tok_per_s = session_tokens_done / max(cumulative_train_s, 1e-6)
+                    train_eta_s, eta_s = _compute_eta_pair(step_idx + 1)
                     recent_rows.append(
                         {
                             "step": step_idx + 1,
@@ -810,6 +984,7 @@ def run_training(
                         cumulative_loss_tokens=round(cumulative_loss_tokens, 1),
                         cumulative_rows_done=cumulative_rows_done,
                         tokens_per_s=round(tok_per_s, 1),
+                        train_eta_s=round(train_eta_s, 1) if train_eta_s is not None else None,
                         eta_s=round(eta_s, 1) if eta_s is not None else None,
                     )
 
@@ -851,13 +1026,14 @@ def run_training(
         train_step_s = time.monotonic() - t_step
         eval_s: float | None = None
         val_nll: float | None = None
+        val_res: ValEvalResult | None = None
         should_eval = num_val_rows > 0 and (
             (eval_every > 0 and step_num % eval_every == 0) or step_num == total_steps
         )
         if should_eval:
             t_eval = time.monotonic()
             _publish_progress(phase="eval", step=step_num, eval_row=0, eval_total_rows=num_val_rows)
-            val_nll = _evaluate_val_nll(
+            val_res = _evaluate_val_details(
                 ctx,
                 model,
                 source,
@@ -868,6 +1044,12 @@ def run_training(
                 ),
             )
             eval_s = time.monotonic() - t_eval
+            last_eval_s = eval_s
+            if val_res is not None:
+                val_nll = val_res.primary_nll
+                val_tokens_total = val_res.val_tokens
+                if val_res.val_nll_by_group:
+                    last_val_by_group = val_res.val_nll_by_group
             last_val_nll = val_nll
 
         barrier(ctx)
@@ -916,6 +1098,12 @@ def run_training(
                 rec["eval_s"] = round(eval_s, 3)
             if val_nll is not None:
                 rec["test/nll"] = round(val_nll, 6)
+            if val_res is not None:
+                rec["val_nll_example"] = round(val_res.val_nll_example, 6)
+                rec["val_nll_token"] = round(val_res.val_nll_token, 6)
+                if val_res.val_nll_by_group:
+                    rec["val_nll_by_group"] = val_res.val_nll_by_group
+                    rec["val_rows_by_group"] = val_res.val_rows_by_group
             _append_jsonl(metrics_path, rec)
             val_str = f" val_nll={val_nll:.6f}" if val_nll is not None else ""
             print(
@@ -924,16 +1112,20 @@ def run_training(
                 f"step_s={step_s:.1f} peak_gib={peak_mem_gib:.2f}",
                 flush=True,
             )
+            post_step_train_eta, post_step_eta = _compute_eta_pair(step_num + 1)
             _publish_progress(
                 phase="training",
                 step=step_num,
                 epoch=epoch_num,
                 last_train_nll=round(train_mean_nll, 6),
                 last_val_nll=round(last_val_nll, 6) if last_val_nll is not None else None,
+                last_val_by_group=last_val_by_group,
                 last_grad_norm=round(global_norm, 6),
                 last_peak_mem_gib=round(peak_mem_gib, 3),
                 last_step_s=round(step_s, 2),
                 learning_rate=lr,
+                train_eta_s=round(post_step_train_eta, 1) if post_step_train_eta is not None else None,
+                eta_s=round(post_step_eta, 1) if post_step_eta is not None else None,
             )
             if wb_run is not None:
                 try:
@@ -1025,6 +1217,7 @@ def run_training(
     _publish_progress(
         phase="done",
         step=total_steps,
+        train_eta_s=0.0,
         eta_s=0.0,
         elapsed_s=round(total_elapsed, 2),
         total_elapsed_s=round(wall_elapsed, 2),
@@ -1043,6 +1236,7 @@ def run_training(
         "final_train_mean_nll": round(last_train_nll, 6),
         "step0_val_nll": round(step0_val_nll, 6) if step0_val_nll is not None else None,
         "final_val_nll": round(last_val_nll, 6) if last_val_nll is not None else None,
+        "final_val_by_group": last_val_by_group,
         "final_adapter_dir": str(final_dir),
         "metrics_jsonl": str(metrics_path),
         "elapsed_s": round(total_elapsed, 2),

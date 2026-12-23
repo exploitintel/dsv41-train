@@ -287,22 +287,21 @@ def test_lazy_jsonl_shuffle_is_nontrivial_and_deterministic(tmp_path: Path) -> N
     assert sorted(order1) == sorted(orig)
 
 
-def test_real_cyber_v3_report_schema_loads() -> None:
+def test_external_report_schema_loads_when_configured() -> None:
     env_dir = os.environ.get("DSV41_REAL_REPORT_DIR")
     if not env_dir:
         pytest.skip("DSV41_REAL_REPORT_DIR not set")
     real_dir = Path(env_dir)
-    if not (real_dir / "cyber-v3-ds.report.json").is_file():
+    candidates = sorted(real_dir.glob("*.report.json"))
+    if not candidates:
         pytest.skip("dataset report artifacts not present")
-    report = load_report(real_dir, "cyber-v3-ds")
-    assert report.model.startswith("deepseek-ai/DeepSeek-V4.1-Flash-1017")
-    assert report.max_len == 262144
+    name = candidates[0].name[: -len(".report.json")]
+    report = load_report(real_dir, name)
+    assert report.model.startswith("deepseek-ai/DeepSeek-V4.1-Flash-")
+    assert report.max_len >= 2
     assert report.renderer == "deepseekv4_1"
-    assert report.rendering["preserve_thinking"] is True
     assert report.rendering["has_extension_property"] is True
-    assert report.raw["rows"] == {"train": 278, "val": 31}
-    assert report.raw["tokens_by_split"] == {"train": 17183313, "val": 1493549}
-    assert report.raw["loss_tokens"] == {"train": 5097249, "val": 439948}
+    assert set(report.raw["rows"].keys()) == {"train", "val"}
 
 
 def test_canonicalize_chat_messages_extracts_thinking_blocks_and_turn_weights() -> None:

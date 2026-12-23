@@ -111,7 +111,7 @@ def verify_dataset_integrity(
             f"dataset renderer {report.renderer!r} does not match expected {expected_renderer!r}"
         )
     if require_preserve_thinking:
-        if built.get("preserve_thinking") is not True:
+        if built.get("thinking_mode") != "chat" and built.get("preserve_thinking") is not True:
             raise ValueError(
                 f"dataset built with preserve_thinking={built.get('preserve_thinking')!r}; True required"
             )
@@ -308,7 +308,7 @@ def run_smoke_test(
             )
         lengths: list[int] = []
         total_tokens = 0
-        loss_tokens = 0
+        loss_tokens = 0.0
         for idx, row in enumerate(ds.iter_rows()):
             if "messages" not in row or not isinstance(row["messages"], list) or not row["messages"]:
                 raise ValueError(f"{split} row {idx}: missing or empty 'messages'")
@@ -318,8 +318,8 @@ def run_smoke_test(
                     raise ValueError(f"{split} row {idx}: ids/weights length mismatch")
                 if len(ids) > report.max_len:
                     raise ValueError(f"{split} row {idx}: {len(ids)} tokens > max_len {report.max_len}")
-                row_loss = sum(1 for w in weights[1:] if w > 0)
-                if row_loss == 0:
+                row_loss = sum(float(w) for w in weights[1:] if w > 0.0)
+                if row_loss <= 0.0:
                     raise ValueError(f"{split} row {idx}: zero supervised target tokens")
                 lengths.append(len(ids))
                 total_tokens += len(ids)
@@ -330,20 +330,25 @@ def run_smoke_test(
             "batches": (rows + batch_size - 1) // batch_size if rows else 0,
         }
         if render_fn is not None:
-            if split in reported_tokens and total_tokens != int(reported_tokens[split]):
-                raise ValueError(
-                    f"{split} token count mismatch: rendered {total_tokens}, "
-                    f"report claims {reported_tokens[split]}"
-                )
-            if split in reported_loss and loss_tokens != int(reported_loss[split]):
-                raise ValueError(
-                    f"{split} loss_tokens mismatch: rendered {loss_tokens}, "
-                    f"report claims {reported_loss[split]}"
-                )
+            approx_counts = report.rendering.get("token_count_mode") in (
+                "utf8_byte_estimate",
+                "hf_tokenizer_approx_template",
+            )
+            if not approx_counts:
+                if split in reported_tokens and total_tokens != int(reported_tokens[split]):
+                    raise ValueError(
+                        f"{split} token count mismatch: rendered {total_tokens}, "
+                        f"report claims {reported_tokens[split]}"
+                    )
+                if split in reported_loss and round(loss_tokens) != int(reported_loss[split]):
+                    raise ValueError(
+                        f"{split} loss_tokens mismatch: rendered {round(loss_tokens)}, "
+                        f"report claims {reported_loss[split]}"
+                    )
             info.update(
                 {
                     "tokens": total_tokens,
-                    "loss_tokens": loss_tokens,
+                    "loss_tokens": round(loss_tokens),
                     "length_percentiles": _length_percentiles(lengths),
                 }
             )
@@ -450,10 +455,49 @@ def canonicalize_chat_messages(
                         clean["reasoning_content"] = think_joined
             elif raw_content is None:
                 clean["content"] = ""
+            elif not isinstance(raw_content, str):
+                raise ValueError(
+                    f"message {idx}: assistant 'content' must be a string, list of blocks, or null, "
+                    f"got {type(raw_content).__name__}"
+                )
+            for rk in ("reasoning_content", "reasoning"):
+                rv = clean.get(rk)
+                if rv is not None and not isinstance(rv, str):
+                    raise ValueError(
+                        f"message {idx}: assistant {rk!r} must be a string or null, got {type(rv).__name__}"
+                    )
             assistant_weights.append(w)
         else:
-            if clean.get("content") is None:
+            raw_other = clean.get("content")
+            if raw_other is None:
                 clean["content"] = ""
+            elif isinstance(raw_other, list):
+                text_parts = []
+                for b_idx, block in enumerate(raw_other):
+                    if not isinstance(block, Mapping):
+                        raise ValueError(
+                            f"message {idx} block {b_idx}: expected object, got {type(block).__name__}"
+                        )
+                    b_type = block.get("type")
+                    if b_type in ("text", "input_text", "output_text"):
+                        val = block.get("text")
+                        if val is not None:
+                            if not isinstance(val, str):
+                                raise ValueError(
+                                    f"message {idx} block {b_idx}: 'text' must be a string"
+                                )
+                            if val:
+                                text_parts.append(val)
+                    else:
+                        raise ValueError(
+                            f"message {idx} ({role}) block {b_idx}: unsupported block type {b_type!r}"
+                        )
+                clean["content"] = "\n\n".join(text_parts)
+            elif not isinstance(raw_other, str):
+                raise ValueError(
+                    f"message {idx} ({role}): 'content' must be a string, list of text blocks, or null, "
+                    f"got {type(raw_other).__name__}"
+                )
 
         normalized.append(clean)
 
@@ -711,7 +755,14 @@ def tokenize_chat_jsonl(
                         f"(length={len(ids)}, train_on={train_on!r})"
                     )
 
-                fout.write(json.dumps({"ids": ids, "loss_weights": lw}, separators=(",", ":")) + "\n")
+                out_rec: dict[str, Any] = {"ids": ids, "loss_weights": lw}
+                raw_grp = row.get("group") if isinstance(row, Mapping) else None
+                if raw_grp is not None and str(raw_grp).strip():
+                    out_rec["group"] = str(raw_grp).strip()
+                raw_id = row.get("id") if isinstance(row, Mapping) else None
+                if raw_id is not None and str(raw_id).strip():
+                    out_rec["id"] = str(raw_id).strip()
+                fout.write(json.dumps(out_rec, separators=(",", ":")) + "\n")
                 rows_written += 1
                 total_tokens += len(ids)
                 total_loss_tokens += row_loss

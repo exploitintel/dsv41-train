@@ -17,15 +17,19 @@ Distributed **8-node or 4-node NVIDIA DGX Spark** LoRA SFT training suite for
   checkpointing on 8 Sparks with on-demand NVMe Engram lookup
   (`DSV41_ENGRAM_ON_DISK=1`) and lossless NVMe segment-boundary spilling
   (`DSV41_SPILL_BOUNDARIES=auto`) on 4 Sparks.
-- **Serving-identical V4.1 chat tokenizer & verified MXFP8/BF16 merger:**
-  `python -m dsv41_train.cli tokenize` encodes multi-turn `<think>` reasoning,
-  DSML tool calls, and literal control-token escaping identically to live vLLM
-  serving; `python -m dsv41_train.cli merge` exports flat PEFT adapters directly
-  into a standalone checkpoint ready for `tp4` or `tp8` serving.
-- **Zero-dependency live web monitor (`:8765`):** host-only Python dashboard
-  tracking progress, ETA, Train/Val NLL curves (with optional reference run
-  overlay), grad norm, LR, Peak CUDA memory, microbatch ticker, and per-Spark
-  GPU/RAM/temperature/power/swap health.
+- **End-to-end dataset prep, linter, and V4.1 chat tokenizer:**
+  `prepare-dataset` chunks `> 240K` multi-turn sessions at closed tool-call
+  boundaries and performs zero-leakage group-stratified splitting;
+  `check-dataset` audits tool calls, group overlap, secrets/private IPs,
+  repetition loops, and decodes colorized loss-mask previews; `tokenize`
+  encodes `<think>` reasoning, DSML tool calls, and control-token escaping
+  identically to live vLLM serving; and `merge` exports standalone MXFP8
+  checkpoints ready for `tp4` or `tp8` serving.
+- **Zero-dependency live web monitor & Loss-Mask Studio (`:8765`):** host-only
+  Python dashboard (`4-Spark` or `8-Spark`) with multi-run and reference
+  switching, token-exact ETA, Train/Val NLL curves, stratified per-group
+  validation (`val_nll_by_group`), Best-Val checkpoint commands, per-Spark
+  hardware health, and an interactive Dataset & Loss-Mask Studio tab.
 
 ## Prerequisites
 
@@ -60,13 +64,19 @@ Set `SSH_USER`, `WORLD_SIZE` (`8` or `4`), `ALL` (node LAN/fabric IPs), and
 `NODE_NUM`. For **4 Sparks**, uncomment `DSV41_ENGRAM_ON_DISK="1"` (and the
 switchless ring block if cabled as a direct 4-node DAC ring without a switch).
 
-### 2. Tokenize Chat JSONL (`messages` + optional `tools`)
+### 2. Prepare, Audit, and Tokenize Chat JSONL (`messages` + optional `tools`)
 
 Each input JSONL line is an OpenAI-compatible conversation object
-`{"messages": [...], "tools": [...]}`. Assistant turns support `reasoning_content`
-(or `reasoning`), structured `[{"type": "thinking", ...}, {"type": "text", ...}]`
-blocks, `tool_calls`, and optional per-turn `"trainable": false` or `"weight"`
-overrides:
+`{"messages": [...], "tools": [...], "group": "..."}`. Assistant turns support
+`reasoning_content` (or `reasoning`), structured
+`[{"type": "thinking", ...}, {"type": "text", ...}]` blocks, `tool_calls`, and
+optional per-turn `"trainable": false` or `"weight"` overrides. See
+[`docs/dataset-guide.md`](docs/dataset-guide.md) for the full curation, 240K
+closed-tool chunking, anchor-mixing, and loss-mask inspection guide.
+
+To chunk `> 240K` traces at closed tool boundaries, split `train`/`val` by
+`group` with zero leakage, audit structure/hygiene, and emit V4.1
+`.tokens.jsonl` in one step inside `spark-ds41f:1214`:
 
 ```bash
 docker run --rm --entrypoint python3 \
@@ -74,17 +84,28 @@ docker run --rm --entrypoint python3 \
   -v "$HOME/dsv41-train:/opt/dsv41-train:ro" \
   -v "$HOME/dsv41-train-runs:/runs:rw" \
   -e PYTHONPATH=/opt/dsv41-train:/opt/spark-ds41f/candidate/vllm \
-  spark-ds41f:1214 -m dsv41_train.cli tokenize \
+  spark-ds41f:1214 -m dsv41_train.cli prepare-dataset \
     --model-dir /model \
-    --input-jsonl /runs/data/train.jsonl \
-    --output-jsonl /runs/data/train.tokens.jsonl \
-    --thinking-mode thinking --train-on all-assistant --max-seq-len 262144
+    --input-jsonl /runs/raw/traces.jsonl \
+    --output-dir /runs/data \
+    --name my-sft \
+    --chunk-tokens 240000 --max-seq-len 262144 --val-ratio 0.10 \
+    --tokenize
 ```
 
-Run the same command for `val.jsonl` -> `val.tokens.jsonl` if you want periodic
-validation NLL evaluation during training (`$HOME/dsv41-train-runs/data/` only
-needs to reside on Rank 0; Rank 0 broadcasts each tokenized sequence over the
-fabric).
+Or audit and visually inspect supervised vs masked token spans on any existing
+dataset (works on host Python 3 without GPU or `vllm`):
+
+```bash
+python3 -m dsv41_train.cli check-dataset \
+  --train-jsonl $HOME/dsv41-train-runs/data/my-sft.train.tokens.jsonl \
+  --val-jsonl $HOME/dsv41-train-runs/data/my-sft.val.tokens.jsonl \
+  --model-dir /var/tmp/models/DeepSeek-V4.1-Flash-1214 \
+  --inspect-row 0
+```
+
+*(If your `train.jsonl` and `val.jsonl` are already split and `<= 262,144`
+tokens, you can also invoke `dsv41_train.cli tokenize` directly on each file.)*
 
 ### 3. Qualify Cluster Fabric & Sharded Weight Loading
 
@@ -105,20 +126,23 @@ full 256K forward + backward + AdamW stress step.)*
 ```bash
 scripts/train_8x.sh train \
   --output-dir /runs/my-sft-run \
-  --train-tokens-jsonl /runs/data/train.tokens.jsonl \
-  --val-tokens-jsonl /runs/data/val.tokens.jsonl \
+  --train-tokens-jsonl /runs/data/my-sft.train.tokens.jsonl \
+  --val-tokens-jsonl /runs/data/my-sft.val.tokens.jsonl \
   --lora-rank 32 --lora-alpha 64 \
   --batch-size 4 --epochs 2 --lr 1e-4 --lr-schedule linear \
   --loss-weighting example \
   --eval-every 20 --save-every 20 --backend sm121
 ```
 
-To watch the run in a browser (`http://<rank0-ip>:8765/`), start the zero-GPU
-host monitor on Rank 0:
+To watch the run and browse the Dataset & Loss-Mask Studio in a browser
+(`http://<rank0-ip>:8765/`), start the zero-GPU host monitor on Rank 0:
 
 ```bash
 PYTHONPATH=$HOME/dsv41-train python3 -m dsv41_train.monitor \
   --run-dir $HOME/dsv41-train-runs/my-sft-run \
+  --runs-root $HOME/dsv41-train-runs \
+  --dataset-dir $HOME/dsv41-train-runs/data \
+  --model-dir /var/tmp/models/DeepSeek-V4.1-Flash-1214 \
   --nodes-file $HOME/dsv41-train/nodes.json \
   --host 0.0.0.0 --port 8765
 ```
@@ -220,7 +244,10 @@ with identical numerical precision and exported PEFT format:
 python -m dsv41_train.cli plan --world-size 8 --seq-len 243042
 DSV41_ENGRAM_ON_DISK=1 python -m dsv41_train.cli plan --world-size 4 --seq-len 243042
 
-# Run full unit + 2-rank distributed Gloo test suite (107 tests)
+# Audit & inspect decoded loss-mask spans on chat or .tokens.jsonl
+python -m dsv41_train.cli check-dataset --train-jsonl path/to/train.jsonl --inspect-row 0
+
+# Run full unit + 2-rank distributed Gloo test suite
 pytest -v
 ```
 
@@ -231,8 +258,11 @@ pytest -v
   sharding rules, streaming byte-offset safetensors loader, 32-thread NVMe
   `DiskRows` Engram reader, unlinked-fd NVMe `SpilledBoundaryStore`, and
   NCCL/Gloo fabric setup + Gate 0.
-- `dsv41_train/dataset.py`: serving-identical V4.1 chat JSONL tokenizer
-  (`cli tokenize`), lazy byte-offset JSONL reader, and bundle provenance validator.
+- `dsv41_train/dataset.py`, `dataset_tools.py`: serving-identical V4.1 chat
+  JSONL tokenizer (`cli tokenize`), closed-tool-boundary 240K chunker &
+  zero-leakage group splitter (`cli prepare-dataset`), structural/hygiene
+  auditor & `tokenizer.json` loss-mask visualizer (`cli check-dataset`), lazy
+  byte-offset JSONL reader, and bundle provenance validator.
 - `dsv41_train/quant.py`, `ops/`, `kernels/`: TileLang/Triton/cuBLAS MXFP8 &
   MXFP4 kernels, CSA2 Sparse MLA (`attention.py`, `sparse_mla_bwd.py`), EP MoE
   (`moe.py`, `moe_mxfp4_grouped.py`, `moe_mxfp4_bwd.py`), switchless ring
@@ -244,9 +274,13 @@ pytest -v
   web dashboard, and CLI.
 - `scripts/train_8x.sh`, `scripts/launch-rank.sh`: multi-node SSH/Docker
   orchestrator and RoCE v2 container launcher.
+- [`docs/dataset-guide.md`](docs/dataset-guide.md): chat/tool/reasoning JSONL
+  schema, anchor mixing, safe 240K closed-tool chunking (`prepare-dataset`),
+  hygiene/leakage auditing & loss-mask visualization (`check-dataset`), and
+  stratified per-group validation (`val_nll_by_group`).
 - [`docs/operations.md`](docs/operations.md): cluster setup (8-Spark, 4-Spark,
-  switchless DAC ring), tokenization options, checkpoint resume, web monitor,
-  and fast 41-shard merge + hardlink deployment guide.
+  switchless DAC ring), tokenization options, checkpoint resume, web monitor &
+  Loss-Mask Studio, and fast 41-shard merge + hardlink deployment guide.
 - [`docs/architecture-spec.md`](docs/architecture-spec.md): DeepSeek-V4.1-Flash
   model contract, distributed `EP+SP+VP` dataflow, 8-Spark & 4-Spark 256K
   memory budgets, and verification gate specifications.

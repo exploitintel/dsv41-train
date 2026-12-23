@@ -190,7 +190,7 @@ class TrainConfig:
     adaptive_checkpointing: bool = True
     ce_chunk_tokens: int = 4_096
     moe_chunk_tokens: int = 8_192
-    # Matches proven --memory=112g container cap on 123.18 GiB DGX Sparks (launch-vllm-tp6.sh).
+    # Matches proven --memory=112g container cap on 123.18 GiB DGX Sparks.
     available_gib_per_node: float = 112.0
     engram_on_disk: bool = field(default_factory=engram_on_disk_default)
     spill_boundaries: str = field(default_factory=spill_boundaries_default)

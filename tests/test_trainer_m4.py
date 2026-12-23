@@ -498,3 +498,225 @@ def test_loss_weighting_example_vs_token_and_fp64_grad_norm_and_unembed_only(tmp
     # Clipped global norm must be ~1.0 (NOT zeroed by inf clip_coef!).
     clipped_sq = sum(float(m.grad.double().square().sum().item()) for m in masters if m.grad is not None)
     assert abs(math.sqrt(clipped_sq) - 1.0) < 1e-3
+
+
+def test_stratified_val_nll_by_group_token_exact_eta_and_fingerprint_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify per-group validation NLL exactness, checkpoint fingerprint stability with `group`,
+    and token-exact ETA stability across 10x sequence-length skew.
+    """
+    from dsv41_train.loader import load_rank_weights
+    from dsv41_train.model import DeepSeekV41Model
+    from dsv41_train.trainer import _Rank0RowSource
+
+    cfg = _cross_segment_cfg()
+    model_dir = tmp_path / "model_grp"
+    _write_synthetic_checkpoint(model_dir, cfg, seed=83)
+
+    # 1. Fingerprint backward-compatibility: adding `group` and `id` must NOT alter dataset_fingerprint!
+    plain_p = tmp_path / "plain.tokens.jsonl"
+    grouped_p = tmp_path / "grouped.tokens.jsonl"
+    short_ids = [1, 2, 3, 4]
+    short_lw = [0.0, 0.0, 1.0, 1.0]
+    long_ids = [(k * 3 + 1) % cfg.vocab_size for k in range(40)]
+    long_lw = [0.0, 0.0] + [1.0] * 38
+
+    plain_p.write_text(
+        json.dumps({"ids": short_ids, "loss_weights": short_lw}) + "\n"
+        + json.dumps({"ids": long_ids, "loss_weights": long_lw}) + "\n",
+        encoding="utf-8",
+    )
+    grouped_p.write_text(
+        json.dumps({"ids": short_ids, "loss_weights": short_lw, "group": "domain", "id": "r0"}) + "\n"
+        + json.dumps({"ids": long_ids, "loss_weights": long_lw, "group": "anchor", "id": "r1"}) + "\n",
+        encoding="utf-8",
+    )
+    src_plain = _Rank0RowSource(
+        data_dir=None, dataset_name=None, train_tokens_jsonl=plain_p, val_tokens_jsonl=None, max_seq_len=64
+    )
+    src_grouped = _Rank0RowSource(
+        data_dir=None, dataset_name=None, train_tokens_jsonl=grouped_p, val_tokens_jsonl=None, max_seq_len=64
+    )
+    assert src_plain.dataset_fingerprint == src_grouped.dataset_fingerprint
+
+    # 2. Stratified validation (`val_nll_by_group`, `val_rows_by_group`, `val_nll_example`, `val_nll_token`)
+    # plus token-exact ETA under 10x row-length skew (4 tokens -> 40 tokens, batch_size=1, seed chosen so short runs first).
+    val_rows = [
+        {"ids": [2, 5, 8, 11, 14], "loss_weights": [0.0, 1.0, 1.0, 1.0, 1.0], "group": "domain"},
+        {"ids": [3, 6, 9, 12, 15, 18, 21, 24, 27], "loss_weights": [0.0] + [1.0] * 8, "group": "domain"},
+        {"ids": [4, 7, 10, 13, 16, 19], "loss_weights": [0.0] + [1.0] * 5, "group": "anchor"},
+    ]
+    val_p = tmp_path / "val_grouped.tokens.jsonl"
+    val_p.write_text("\n".join(json.dumps(r) for r in val_rows) + "\n", encoding="utf-8")
+
+    # Find seed where train_order(0, seed)[0] == 0 (4-token row runs in Step 1, 40-token row runs in Step 2).
+    chosen_seed = next(s for s in range(20) if src_grouped.train_order(0, s) == [0, 1])
+
+    # Capture intermediate `progress.json` snapshots on every atomic write to inspect Step-1 `train_eta_s`!
+    observed_progress: list[dict] = []
+    orig_fb = DeepSeekV41Model.forward_backward_loss
+    fake_clock = [100.0]
+
+    def _fake_monotonic() -> float:
+        return fake_clock[0]
+
+    def _timed_fb(self, ids_t, w_t, **kw):
+        out = orig_fb(self, ids_t, w_t, **kw)
+        # Advance monotonic clock strictly proportional to token length: 1.0s / token (1.0 tok/s).
+        fake_clock[0] += 1.0 * int(ids_t.shape[0])
+        return out
+
+    orig_ev = DeepSeekV41Model.forward_loss
+
+    def _timed_fl(self, ids_t, w_t, **kw):
+        out = orig_ev(self, ids_t, w_t, **kw)
+        fake_clock[0] += 0.4 * int(ids_t.shape[0])
+        return out
+
+    import dsv41_train.trainer as trainer_mod
+
+    orig_wp = trainer_mod._write_progress
+
+    def _spy_wp(path: Path, payload: dict) -> None:
+        observed_progress.append(json.loads(json.dumps(payload)))
+        orig_wp(path, payload)
+
+    monkeypatch.setattr(trainer_mod.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(DeepSeekV41Model, "forward_backward_loss", _timed_fb)
+    monkeypatch.setattr(DeepSeekV41Model, "forward_loss", _timed_fl)
+    monkeypatch.setattr(trainer_mod, "_write_progress", _spy_wp)
+
+    ctx = DistContext(rank=0, local_rank=0, world_size=1, backend="gloo", device="cpu")
+    run_dir = tmp_path / "run_strat"
+    summary = run_training(
+        ctx,
+        model_dir=model_dir,
+        output_dir=run_dir,
+        train_cfg=TrainConfig(
+            world_size=1,
+            max_seq_len=64,
+            lora_rank=4,
+            lora_alpha=8.0,
+            batch_size=1,
+            epochs=1,
+            learning_rate=1e-12,  # Step-0 eval runs before any optimizer update (exact zero-LoRA parity)
+            loss_weighting="example",
+            checkpoint_segment_layers=2,
+            seed=chosen_seed,
+        ),
+        train_tokens_jsonl=grouped_p,
+        val_tokens_jsonl=val_p,
+        backend="torch_ref",
+        eval_every=2,
+        save_every=0,
+        check_memory_plan=False,
+    )
+
+    # Cross-check Step-1 token-exact ETA: after 4-token row at 1.0 tok/s (`4.0s`), 40 train tokens remain!
+    # Naive row-average would predict `4.0s` (10x wrong); token-exact `train_eta_s` must be `40 / 1.0 = 40.0s`!
+    step1_snaps = [
+        p for p in observed_progress
+        if p.get("cumulative_rows_done") == 1 and p.get("train_eta_s") is not None
+    ]
+    assert step1_snaps, "missing progress snapshot after row 1"
+    snap1 = step1_snaps[0]
+    assert snap1["total_tokens_planned"] == 44
+    assert snap1["cumulative_tokens"] == 4
+    assert snap1["tokens_per_s"] == pytest.approx(1.0, rel=1e-3)
+    assert snap1["train_eta_s"] == pytest.approx(40.0, abs=0.05)
+    # One final eval (`20` val tokens * `0.4s` = `8.0s`) remains at Step 2, so total `eta_s` == `48.0s`!
+    assert snap1["eta_s"] == pytest.approx(48.0, abs=0.05)
+
+    # Cross-check exact per-group validation math against standalone forward_loss (both example and token weighting).
+    loaded = load_rank_weights(model_dir, 0, 1, cfg, device="cpu")
+    lora0 = LoRAAdapter(cfg, rank=4, alpha=8.0, vp_rank=0, vp_world_size=1, device="cpu", seed=chosen_seed)
+    ref_model = DeepSeekV41Model(cfg, loaded.tensors, rank=0, world_size=1, lora=lora0, backend="torch_ref", model_dir=model_dir)
+    row_nlls = []
+    row_nll_sums = []
+    row_w_sums = []
+    for vr in val_rows:
+        m_nll, nll_s, w_s = ref_model.forward_loss(
+            torch.tensor(vr["ids"], dtype=torch.int64),
+            torch.tensor(vr["loss_weights"], dtype=torch.float32),
+        )
+        row_nlls.append(float(m_nll.item()))
+        row_nll_sums.append(float(nll_s))
+        row_w_sums.append(float(w_s))
+
+    expected_domain = round((row_nlls[0] + row_nlls[1]) / 2.0, 6)
+    expected_anchor = round(row_nlls[2], 6)
+    metrics = [json.loads(ln) for ln in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert metrics[0]["step"] == 0
+    assert metrics[0]["val_rows_by_group"] == {"anchor": 1, "domain": 2}
+    assert metrics[0]["val_nll_by_group"]["domain"] == pytest.approx(expected_domain, abs=1e-5)
+    assert metrics[0]["val_nll_by_group"]["anchor"] == pytest.approx(expected_anchor, abs=1e-5)
+    assert summary["final_val_by_group"] == metrics[-1]["val_nll_by_group"]
+    final_prog = json.loads((run_dir / "progress.json").read_text(encoding="utf-8"))
+    assert final_prog["eta_s"] == 0.0
+    assert final_prog["train_eta_s"] == 0.0
+
+    # Verify `loss_weighting="token"` computes token-weighted `val_nll_by_group` AND checkpoint resume preserves prior tokens.
+    run_tok_dir = tmp_path / "run_strat_tok"
+    run_training(
+        ctx,
+        model_dir=model_dir,
+        output_dir=run_tok_dir,
+        train_cfg=TrainConfig(
+            world_size=1,
+            max_seq_len=64,
+            lora_rank=4,
+            lora_alpha=8.0,
+            batch_size=1,
+            epochs=1,
+            learning_rate=1e-12,
+            loss_weighting="token",
+            checkpoint_segment_layers=2,
+            seed=chosen_seed,
+        ),
+        train_tokens_jsonl=grouped_p,
+        val_tokens_jsonl=val_p,
+        backend="torch_ref",
+        eval_every=0,
+        save_every=1,
+        max_steps=1,
+        check_memory_plan=False,
+    )
+    tok_m0 = json.loads((run_tok_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    expected_domain_tok = round((row_nll_sums[0] + row_nll_sums[1]) / (row_w_sums[0] + row_w_sums[1]), 6)
+    assert tok_m0["val_nll_by_group"]["domain"] == pytest.approx(expected_domain_tok, abs=1e-5)
+
+    # Resume step 2 from `checkpoints/final` of `max_steps=1` run: `cumulative_tokens` and `cumulative_loss_tokens`
+    # must start from Step 1's completed tokens (`4` total, `2.0` loss) rather than resetting to `0`!
+    observed_progress.clear()
+    run_res_dir = tmp_path / "run_strat_resumed"
+    run_training(
+        ctx,
+        model_dir=model_dir,
+        output_dir=run_res_dir,
+        train_cfg=TrainConfig(
+            world_size=1,
+            max_seq_len=64,
+            lora_rank=4,
+            lora_alpha=8.0,
+            batch_size=1,
+            epochs=1,
+            learning_rate=1e-12,
+            loss_weighting="token",
+            checkpoint_segment_layers=2,
+            seed=chosen_seed,
+        ),
+        train_tokens_jsonl=grouped_p,
+        val_tokens_jsonl=val_p,
+        resume_from=run_tok_dir / "checkpoints" / "final",
+        backend="torch_ref",
+        eval_every=0,
+        save_every=0,
+        check_memory_plan=False,
+    )
+    init_train_snap = next(p for p in observed_progress if p.get("phase") == "training" and p.get("step") == 1)
+    assert init_train_snap["cumulative_tokens"] == 4
+    assert init_train_snap["cumulative_loss_tokens"] == 2.0
+    final_res_prog = json.loads((run_res_dir / "progress.json").read_text(encoding="utf-8"))
+    assert final_res_prog["cumulative_tokens"] == 44
+    assert final_res_prog["cumulative_loss_tokens"] == 40.0

@@ -43,10 +43,24 @@ dispatch/combine with a 2-round neighbor-only `batch_isend_irecv` exchange
 (`dsv41_train/ops/exchange.py`) where opposite-rank traffic relays through an
 adjacent neighbor.
 
-## 2. Dataset Tokenization (`dsv41_train.cli tokenize`)
+## 2. Dataset Prep, Auditing & Tokenization (`prepare-dataset`, `check-dataset`, `tokenize`)
 
-Run `dsv41_train.cli tokenize` inside `spark-ds41f:1214` (CPU-only; no `--gpus`
-flag required, so you can pre-tokenize even while GPUs are busy):
+See [`docs/dataset-guide.md`](dataset-guide.md) for the complete schema,
+anchor-mixing, 240K closed-tool-boundary chunking, and loss-mask inspection
+cookbook.
+
+- **Prepare & split raw multi-turn traces (`prepare-dataset`):** chunks `> 240K`
+  trajectories at closed tool-call boundaries, performs a zero-leakage
+  group-stratified train/val split, runs `check-dataset`, writes
+  `<name>.{train,val}.jsonl` + `<name>.report.json`, and (with `--tokenize`
+  inside `spark-ds41f:1214`) emits `<name>.{train,val}.tokens.jsonl`.
+- **Audit & inspect loss masks (`check-dataset`):** validates roles, tool
+  declarations/arguments/IDs, `0` train/val `"group"` overlap, secrets/private
+  IPs, and 12-gram loops, and decodes colorized supervised vs masked token spans
+  via `--inspect-row N` (works on host Python 3 using `tokenizer.json`).
+
+To tokenize pre-split chat JSONL directly inside `spark-ds41f:1214` (CPU-only;
+no `--gpus` flag required, so you can pre-tokenize even while GPUs are busy):
 
 ```bash
 docker run --rm --entrypoint python3 \
@@ -124,13 +138,21 @@ Spark's local NVMe (not shared NFS):
   resume verifies matching `world_size`, `rank`, `step`, `generation`,
   hyperparameters, dataset SHA-256 fingerprint, and base model fingerprint
   across all `W` Sparks before continuing.
-- **Live web monitor (`dsv41_train.monitor`):** runs on Rank 0 host Python 3,
-  reads container cgroup swap directly from `/sys/fs/cgroup/system.slice/`
-  (never calling `docker exec` into training containers), and optionally
-  overlays a baseline `metrics.jsonl` via `--reference-metrics`:
+- **Live web monitor & Dataset Studio (`dsv41_train.monitor`):** runs on Rank 0
+  host Python 3, auto-adapts to `4-Spark` or `8-Spark` clusters, reads container
+  cgroup swap directly from `/sys/fs/cgroup/system.slice/` (never calling
+  `docker exec` into training containers), supports switching across sibling
+  runs under `--runs-root` and comparing against `--reference-metrics` or any
+  sibling run, highlights the **Best Val** checkpoint with one-click copyable
+  `merge` / `--resume-from` commands, and serves the interactive **Dataset &
+  Loss-Mask Studio** tab when `--dataset-dir` (or `--train-jsonl` /
+  `--val-jsonl`) and optional `--model-dir` are supplied:
   ```bash
   PYTHONPATH=$HOME/dsv41-train python3 -m dsv41_train.monitor \
     --run-dir $HOME/dsv41-train-runs/my-sft-run \
+    --runs-root $HOME/dsv41-train-runs \
+    --dataset-dir $HOME/dsv41-train-runs/data \
+    --model-dir /var/tmp/models/DeepSeek-V4.1-Flash-1214 \
     --nodes-file $HOME/dsv41-train/nodes.json \
     --ssh-user admin \
     --host 0.0.0.0 --port 8765 --poll-interval 10
@@ -153,8 +175,7 @@ Spark's local NVMe (not shared NFS):
    `merge` patches the `121` target tensors across `41` safetensors shards
    (dequantizing block-32 MXFP8 -> FP32, adding `scaling * (B @ A)`, and
    requantizing to block-32 UE8M0 + E4M3; `head.weight` merges in exact FP32 ->
-   BF16), hardlinks/copies non-target files, verifies every output shard header,
-   and writes `MERGE_REPORT.json`.
+   BF16), copies non-target files, and writes `MERGE_REPORT.json`.
 2. **Distribute over 200GbE to serving nodes without copying `199 GiB` of
    untouched Engram/MTP shards:**
    - `rsync` the `41` modified shards (`model-00003-of-00048.safetensors`

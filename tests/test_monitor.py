@@ -173,3 +173,194 @@ def test_monitor_nodes_file_loading_and_missing_error(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError, match="nodes file not found"):
         ClusterMonitorState(run_dir, enable_cluster_probe=False, nodes_file=tmp_path / "missing.json")
+
+
+def test_monitor_v2_multirun_security_group_val_best_ckpt_and_dataset_studio(tmp_path: Path) -> None:
+    import urllib.error
+    from dsv41_train.dataset_tools import _UNICODE_TO_BYTE
+    from dsv41_train.monitor import _DASHBOARD_HTML, parse_reference_metrics
+
+    # Enforce plain-hyphen style invariants across entire dashboard HTML/JS.
+    assert "\u00b7" not in _DASHBOARD_HTML
+    assert "\u2014" not in _DASHBOARD_HTML
+    assert "\u2013" not in _DASHBOARD_HTML
+
+    # Verify event-based reference metrics (`completed_steps`, `val/nll_example`, `val/nll_by_group`).
+    ev_ref = parse_reference_metrics(
+        [
+            {"event": "eval", "completed_steps": 0, "val/nll_example": 0.62, "val/nll_by_group": {"domain": 0.65, "anchor": 0.55}},
+            {"event": "train_step", "completed_steps": 1, "train_mean_nll": 0.59, "cost/cumulative_usd": 1.5, "tokens/cumulative/trained": 50000},
+            {"event": "eval", "completed_steps": 65, "val/nll_example": 0.54, "val/nll_by_group": {"domain": 0.56, "anchor": 0.50}},
+        ],
+        label="cloud-ref",
+    )
+    assert ev_ref is not None
+    assert ev_ref["label"] == "cloud-ref"
+    pts_by_step = {p["step"]: p for p in ev_ref["points"]}
+    assert pts_by_step[0]["test/nll"] == 0.62
+    assert pts_by_step[0]["val_nll_by_group"] == {"domain": 0.65, "anchor": 0.55}
+    assert pts_by_step[1]["train_mean_nll"] == 0.59
+    assert pts_by_step[65]["test/nll"] == 0.54
+
+    # Set up multi-run directory (`run_a` active 4-Spark run, `run_b` sibling historical run, `secret_dir` outside).
+    runs_root = tmp_path / "runs"
+    run_a = runs_root / "run_a"
+    run_b = runs_root / "run_b"
+    data_dir = runs_root / "data"
+    tok_dir = tmp_path / "tok"
+    for d in (run_a, run_b, data_dir, tok_dir):
+        d.mkdir(parents=True)
+    outside = tmp_path / "outside_run"
+    outside.mkdir()
+    (outside / "progress.json").write_text('{"phase": "secret"}', encoding="utf-8")
+
+    (run_a / "progress.json").write_text(
+        json.dumps(
+            {
+                "phase": "training",
+                "dataset": "demo.train.tokens.jsonl",
+                "world_size": 4,
+                "step": 20,
+                "total_steps": 40,
+                "cumulative_tokens": 200_000,
+                "total_tokens_planned": 400_000,
+                "train_eta_s": 500.0,
+                "eta_s": 540.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_a / "metrics.jsonl").write_text(
+        json.dumps({"step": 0, "test/nll": 0.80, "val_nll_by_group": {"domain": 0.85, "anchor": 0.70}, "val_rows_by_group": {"domain": 2, "anchor": 1}}) + "\n"
+        + json.dumps({"step": 10, "train_mean_nll": 0.71, "test/nll": 0.62, "tokens": 100_000}) + "\n"
+        + json.dumps({"step": 20, "train_mean_nll": 0.68, "test/nll": 0.66, "val_nll_by_group": {"domain": 0.69, "anchor": 0.60}, "tokens": 100_000}) + "\n",
+        encoding="utf-8",
+    )
+    for s_num in (10, 20):
+        ck = run_a / "checkpoints" / f"step-{s_num:06d}"
+        ck.mkdir(parents=True)
+        (ck / "step.json").write_text(json.dumps({"step": s_num, "epoch": 0}), encoding="utf-8")
+    # Also create `final` checkpoint at step 10 to verify `step-000010` sorts BEFORE `final` and wins tie-breaking!
+    ck_final = run_a / "checkpoints" / "final"
+    ck_final.mkdir(parents=True)
+    (ck_final / "step.json").write_text(json.dumps({"step": 10, "epoch": 0}), encoding="utf-8")
+
+    (run_b / "progress.json").write_text(
+        json.dumps({"phase": "done", "world_size": 8, "step": 20, "total_steps": 20}),
+        encoding="utf-8",
+    )
+    (run_b / "metrics.jsonl").write_text(
+        json.dumps({"step": 0, "test/nll": 0.81}) + "\n"
+        + json.dumps({"step": 20, "train_mean_nll": 0.70, "test/nll": 0.64, "tokens": 190_000}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Build mini ByteLevel tokenizer + pre-tokenized train/val splits for Dataset Studio.
+    b2u = {b: ch for ch, b in _UNICODE_TO_BYTE.items()}
+    (tok_dir / "tokenizer.json").write_text(
+        json.dumps(
+            {
+                "decoder": {"type": "ByteLevel"},
+                "model": {
+                    "type": "BPE",
+                    "vocab": {
+                        "".join(b2u[b] for b in b"user "): 1,
+                        "".join(b2u[b] for b in b"answer"): 2,
+                        "".join(b2u[b] for b in b"val "): 3,
+                    },
+                },
+                "added_tokens": [{"id": 0, "content": "<BOS>", "special": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (data_dir / "demo.train.tokens.jsonl").write_text(
+        json.dumps({"ids": [0, 1, 2], "loss_weights": [0.0, 0.0, 1.0], "group": "g-tr"}) + "\n",
+        encoding="utf-8",
+    )
+    (data_dir / "demo.val.tokens.jsonl").write_text(
+        json.dumps({"ids": [0, 3, 2], "loss_weights": [0.0, 0.0, 1.0], "group": "g-va"}) + "\n",
+        encoding="utf-8",
+    )
+
+    state = ClusterMonitorState(
+        run_a,
+        runs_root=runs_root,
+        dataset_dir=data_dir,
+        model_dir=tok_dir,
+        enable_cluster_probe=False,
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 1. `/api/runs` lists both `run_a` (primary) and `run_b`, never `data` (no run artifacts).
+        with urlopen(f"http://127.0.0.1:{port}/api/runs", timeout=3) as r:
+            runs = json.loads(r.read().decode("utf-8"))["runs"]
+            assert [x["name"] for x in runs] == ["run_a", "run_b"]
+            assert runs[0]["is_primary"] is True
+
+        # 2. `/api/state?run=run_a&ref=run:run_b` overlays sibling `run_b` as reference and marks `step-000010` Best Val!
+        with urlopen(f"http://127.0.0.1:{port}/api/state?run=run_a&ref=run:run_b", timeout=3) as r:
+            snap_a = json.loads(r.read().decode("utf-8"))
+            assert snap_a["progress"]["world_size"] == 4
+            assert snap_a["reference"]["label"] == "run_b"
+            assert snap_a["reference"]["total_tokens"] == 190_000
+            ck_by_name = {c["name"]: c for c in snap_a["checkpoints"]}
+            assert ck_by_name["step-000010"]["val_nll"] == 0.62
+            assert ck_by_name["step-000010"]["is_best_val"] is True
+            assert ck_by_name["step-000020"]["is_best_val"] is False
+
+        # 3. Path traversal attempts on `?run=` and `?ref=` must return 404.
+        for bad_qs in (
+            "?run=../outside_run",
+            "?run=..%2Foutside_run",
+            "?run=data",
+            "?ref=run:../outside_run",
+            "?ref=invalid_scheme",
+        ):
+            try:
+                urlopen(f"http://127.0.0.1:{port}/api/state{bad_qs}", timeout=3)
+                raise AssertionError(f"expected HTTP 404 for {bad_qs}")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 404
+
+        # 4. `/api/dataset` and `/api/dataset/row` serve zero-leakage audit and decoded loss-mask spans.
+        with urlopen(f"http://127.0.0.1:{port}/api/dataset", timeout=3) as r:
+            ds_ov = json.loads(r.read().decode("utf-8"))
+            assert ds_ov["available"] is True
+            assert ds_ov["has_tokenizer_decoder"] is True
+            assert ds_ov["audit"]["status"] == "PASS"
+            assert ds_ov["audit"]["group_overlap"] == []
+
+        with urlopen(f"http://127.0.0.1:{port}/api/dataset/row?split=train&index=0", timeout=3) as r:
+            row0 = json.loads(r.read().decode("utf-8"))
+            assert row0["decoded_with_tokenizer"] is True
+            assert [sp["text"] for sp in row0["spans"]] == ["<BOS>user ", "answer"]
+            assert [sp["trainable"] for sp in row0["spans"]] == [False, True]
+
+        # Out-of-bounds row index returns HTTP 400.
+        try:
+            urlopen(f"http://127.0.0.1:{port}/api/dataset/row?split=train&index=99", timeout=3)
+            raise AssertionError("expected HTTP 400 for out-of-range row index")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+
+        # 5. Path-traversal `progress.json["dataset"]` hints (`../outside.jsonl`, `/etc/hosts`) must NEVER escape!
+        secret_jsonl = tmp_path / "outside.jsonl"
+        secret_jsonl.write_text('{"ids": [0, 1], "loss_weights": [0.0, 1.0]}\n', encoding="utf-8")
+        run_c = runs_root / "run_c"
+        run_c.mkdir()
+        for bad_hint in ("../outside.jsonl", "../../outside.jsonl", str(secret_jsonl)):
+            (run_c / "progress.json").write_text(json.dumps({"phase": "done", "dataset": bad_hint}), encoding="utf-8")
+            state_no_explicit = ClusterMonitorState(run_c, runs_root=runs_root, enable_cluster_probe=False)
+            assert state_no_explicit.dataset_overview()["available"] is False
+            try:
+                state_no_explicit.dataset_row(split="train", index=0)
+                raise AssertionError(f"expected FileNotFoundError for traversal hint {bad_hint!r}")
+            except FileNotFoundError:
+                pass
+    finally:
+        server.shutdown()
+        server.server_close()
