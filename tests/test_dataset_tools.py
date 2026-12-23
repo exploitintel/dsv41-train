@@ -566,3 +566,82 @@ def test_round1_review_regressions_multiline_escapes_multiuser_last_assistant_an
     )
     assert smoke_rendered["rendered"] is True
     assert smoke_rendered["splits"]["train"]["loss_tokens"] == 2 * prep["rows"]["train"]
+
+
+def test_companion_chat_enrichment_for_pre_v030_tokens_jsonl(tmp_path: Path) -> None:
+    tr_tok = tmp_path / "legacy.train.tokens.jsonl"
+    va_tok = tmp_path / "legacy.val.tokens.jsonl"
+    tr_chat = tmp_path / "legacy.train.jsonl"
+    va_chat = tmp_path / "legacy.val.jsonl"
+
+    tr_tok.write_text(
+        json.dumps({"ids": [1, 2, 3], "loss_weights": [0.0, 1.0, 1.0]}) + "\n"
+        + json.dumps({"ids": [1, 4, 5, 6], "loss_weights": [0.0, 0.0, 1.0, 1.0]}) + "\n",
+        encoding="utf-8",
+    )
+    va_tok.write_text(
+        json.dumps({"ids": [1, 7, 8], "loss_weights": [0.0, 1.0, 1.0]}) + "\n",
+        encoding="utf-8",
+    )
+    tr_chat.write_text(
+        json.dumps({"id": "tr-0", "group": "grp-alpha", "messages": [{"role": "user", "content": "q0"}, {"role": "assistant", "content": "a0"}]}) + "\n"
+        + json.dumps({"id": "tr-1", "group": "grp-beta", "messages": [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}]}) + "\n",
+        encoding="utf-8",
+    )
+    va_chat.write_text(
+        json.dumps({"id": "va-0", "group": "grp-gamma", "messages": [{"role": "user", "content": "vq"}, {"role": "assistant", "content": "va"}]}) + "\n",
+        encoding="utf-8",
+    )
+
+    audit = check_dataset(tr_tok, va_tok, include_rows_index=True)
+    assert audit["status"] == "PASS"
+    assert audit["splits"]["train"]["groups"] == 2
+    assert set(audit["splits"]["train"]["by_group"]) == {"grp-alpha", "grp-beta"}
+    assert audit["splits"]["val"]["groups"] == 1
+    assert audit["rows_index"]["train"][1]["group"] == "grp-beta"
+    assert audit["rows_index"]["train"][1]["id"] == "tr-1"
+
+    row1 = inspect_dataset_row(tr_tok, 1)
+    assert row1["group"] == "grp-beta"
+    assert row1["id"] == "tr-1"
+
+    # Cross-split group leakage on companion `.jsonl` must be caught even on legacy `.tokens.jsonl`.
+    va_chat.write_text(
+        json.dumps({"id": "va-leak", "group": "grp-beta", "messages": [{"role": "user", "content": "vq"}, {"role": "assistant", "content": "va"}]}) + "\n",
+        encoding="utf-8",
+    )
+    leaked = check_dataset(tr_tok, va_tok)
+    assert leaked["status"] == "FAIL"
+    assert leaked["group_overlap"] == ["grp-beta"]
+
+    # Mismatched row count in companion file must skip enrichment safely without crashing.
+    va_chat.write_text(
+        json.dumps({"group": "g1", "messages": []}) + "\n"
+        + json.dumps({"group": "g2", "messages": []}) + "\n",
+        encoding="utf-8",
+    )
+    mismatched = check_dataset(tr_tok, va_tok)
+    assert mismatched["status"] == "PASS"
+    assert mismatched["splits"]["val"]["groups"] == 0
+
+    # Non-UTF-8 companion `.jsonl` and symlink escaping directory confinement must be ignored safely.
+    va_chat.write_bytes(b"\xff\xfe\x00\x01invalid-utf8\n")
+    corrupt_comp = check_dataset(tr_tok, va_tok)
+    assert corrupt_comp["status"] == "PASS"
+    assert corrupt_comp["splits"]["val"]["groups"] == 0
+
+    outside_dir = tmp_path / "outside_sec"
+    outside_dir.mkdir()
+    outside_chat = outside_dir / "legacy.val.jsonl"
+    outside_chat.write_text(
+        json.dumps({"id": "esc", "group": "grp-beta", "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]}) + "\n",
+        encoding="utf-8",
+    )
+    va_chat.unlink()
+    va_chat.symlink_to(outside_chat)
+    escaped_comp = check_dataset(tr_tok, va_tok)
+    assert escaped_comp["status"] == "PASS"
+    assert escaped_comp["splits"]["val"]["groups"] == 0
+    assert inspect_dataset_row(va_tok, 0)["group"] is None
+
+

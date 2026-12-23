@@ -364,3 +364,176 @@ def test_monitor_v2_multirun_security_group_val_best_ckpt_and_dataset_studio(tmp
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_monitor_polish_backfill_eta_stem_strip_launcher_log_and_js_syntax(tmp_path: Path) -> None:
+    import re
+    import shutil
+    import subprocess
+    from dsv41_train.monitor import _DASHBOARD_HTML
+
+    runs_root = tmp_path / "runs"
+    run_dir = runs_root / "active_v1"
+    data_dir = runs_root / "data"
+    run_dir.mkdir(parents=True)
+    data_dir.mkdir(parents=True)
+
+    # Sibling `<run_name>.launcher.log` fallback when `run_dir/launcher.log` is absent.
+    (runs_root / "active_v1.launcher.log").write_text("rank0: step 6 started\nrank0: mb 2/4 ok\n", encoding="utf-8")
+
+    # Reference file ending in `.metrics.jsonl` must strip `.metrics` suffix cleanly.
+    ref_file = runs_root / "cloud-baseline.metrics.jsonl"
+    ref_file.write_text(
+        json.dumps({"step": 0, "test/nll": 0.75}) + "\n"
+        + json.dumps({"step": 10, "train_mean_nll": 0.61, "cost/cumulative_usd": 12.5}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Pre-v0.3.0 `progress.json` without `total_tokens_planned` or `num_val_rows`, paired with `<prefix>.report.json`.
+    (data_dir / "bundle.train.tokens.jsonl").write_text(
+        json.dumps({"ids": [1, 2, 3], "loss_weights": [0.0, 1.0, 1.0]}) + "\n",
+        encoding="utf-8",
+    )
+    (data_dir / "bundle.report.json").write_text(
+        json.dumps({"tokens_by_split": {"train": 50_000, "val": 10_000}}),
+        encoding="utf-8",
+    )
+    (run_dir / "progress.json").write_text(
+        json.dumps(
+            {
+                "phase": "training",
+                "dataset": "bundle.train.tokens.jsonl",
+                "epochs": 2,
+                "step": 6,
+                "total_steps": 10,
+                "cumulative_tokens": 60_000,
+                "tokens_per_s": 200.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "metrics.jsonl").write_text(
+        json.dumps({"step": 0, "test/nll": 0.76, "eval_s": 30.0}) + "\n"
+        + json.dumps({"step": 5, "train_mean_nll": 0.64, "test/nll": 0.62, "eval_s": 32.0}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Check non-primary run log reading + primary snapshot backfill.
+    other_run = runs_root / "primary_idle"
+    other_run.mkdir()
+    (other_run / "progress.json").write_text(json.dumps({"phase": "done"}), encoding="utf-8")
+
+    st = ClusterMonitorState(
+        other_run,
+        runs_root=runs_root,
+        reference_metrics=ref_file,
+        dataset_dir=data_dir,
+        enable_cluster_probe=False,
+    )
+    snap = st.snapshot(run_name="active_v1")
+    assert snap["reference"]["label"] == "cloud-baseline"
+    assert snap["logs"] == ["rank0: step 6 started", "rank0: mb 2/4 ok"]
+    assert snap["progress"]["total_tokens_planned"] == 100_000
+    # Remaining train tokens = 40,000 @ 200 tok/s => 200.0s; 1 remaining eval at step 10 @ 32.0s => 232.0s.
+    assert snap["progress"]["train_eta_s"] == 200.0
+    assert snap["progress"]["eta_s"] == 232.0
+
+    # Verify in-flight final step (`step == 10` before step 10 finishes) AND resumed `cumulative_tokens == 0`
+    # still include pre-resume tokens from `metrics.jsonl` and count step 10's pending eval (`rem_ev == 1`).
+    (run_dir / "metrics.jsonl").write_text(
+        json.dumps({"step": 0, "test/nll": 0.76, "eval_s": 30.0}) + "\n"
+        + json.dumps({"step": 5, "train_mean_nll": 0.64, "test/nll": 0.62, "eval_s": 32.0, "tokens": 50_000}) + "\n"
+        + json.dumps({"step": 9, "train_mean_nll": 0.60, "tokens": 35_000}) + "\n",
+        encoding="utf-8",
+    )
+    (run_dir / "progress.json").write_text(
+        json.dumps(
+            {
+                "phase": "training",
+                "dataset": "bundle.train.tokens.jsonl",
+                "epochs": 2,
+                "step": 10,
+                "total_steps": 10,
+                "cumulative_tokens": 0,
+                "tokens_per_s": 100.0,
+                "recent_rows": [{"step": 10, "mb": 1, "seq_len": 5_000}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    snap_final = st.snapshot(run_name="active_v1")
+    # eff_cum = 50_000 + 35_000 + 5_000 = 90_000 -> rem 10_000 @ 100 tok/s => 100.0s + 32.0s pending step-10 eval.
+    assert snap_final["progress"]["train_eta_s"] == 100.0
+    assert snap_final["progress"]["eta_s"] == 132.0
+
+    # `--max-steps` truncated runs (`total_steps != steps_per_epoch * epochs`) must NOT backfill full multi-epoch tokens.
+    (run_dir / "progress.json").write_text(
+        json.dumps(
+            {
+                "phase": "training",
+                "dataset": "bundle.train.tokens.jsonl",
+                "epochs": 2,
+                "steps_per_epoch": 20,
+                "step": 2,
+                "total_steps": 3,
+                "cumulative_tokens": 4_000,
+                "tokens_per_s": 100.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert st.snapshot(run_name="active_v1")["progress"].get("total_tokens_planned") is None
+
+    # Symlinked `<run_name>.launcher.log -> ../outside.log` must be rejected by `_is_confined_file`.
+    outside_log = tmp_path / "outside.log"
+    outside_log.write_text("SECRET_LOG_LINE\n", encoding="utf-8")
+    sib_log = runs_root / "active_v1.launcher.log"
+    sib_log.unlink()
+    sib_log.symlink_to(outside_log)
+    assert st.snapshot(run_name="active_v1")["logs"] == []
+
+    # Companion `.jsonl` edits must invalidate `dataset_overview()` cache automatically.
+    ov1 = st.dataset_overview(run_name="active_v1")
+    assert ov1["audit"]["splits"]["train"]["groups"] == 0
+    (data_dir / "bundle.train.jsonl").write_text(
+        json.dumps({"id": "b-0", "group": "grp-live", "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]}) + "\n",
+        encoding="utf-8",
+    )
+    ov2 = st.dataset_overview(run_name="active_v1")
+    assert ov2["audit"]["splits"]["train"]["groups"] == 1
+    assert ov2["rows_index"]["train"][0]["group"] == "grp-live"
+
+    # Validate embedded dashboard JavaScript syntax and `formatSpanHtml` behavior via Node when installed.
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m = re.search(r"<script>([\s\S]*)</script>", _DASHBOARD_HTML)
+        assert m is not None
+        js_src = m.group(1)
+        js_file = tmp_path / "dashboard.js"
+        js_file.write_text(js_src, encoding="utf-8")
+        chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, chk.stderr
+
+        # Extract escHtml + formatSpanHtml and test V4.1 pre-</think>, quoted/bare DSML tags, no double-wrap, and XSS safety.
+        fn_test = (
+            js_src.split("function fmtDur")[0].split("function escHtml")[1]
+        )
+        harness = (
+            "function escHtml" + fn_test + "\n"
+            "const a = formatSpanHtml('Plan first.</think>\\n<\\uff5cDSML\\uff5c><\\uff5cDSML\\uff5c invoke name=\"read\"><\\uff5cend_of_sentence\\uff5c>');\n"
+            "const b = formatSpanHtml('<think>inner</think> ok <script>alert(1)</script>');\n"
+            "const c = formatSpanHtml('<think>unclosed &lt;think&gt; literal');\n"
+            "console.log(JSON.stringify({a, b, c}));\n"
+        )
+        res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=True)
+        out = json.loads(res.stdout)
+        assert '<span class="tok-think-body">Plan first.</span><span class="tok-think-tag">&lt;/think&gt;</span>' in out["a"]
+        assert '<span class="tok-dsml">&lt;\uff5cDSML\uff5c&gt;</span>' in out["a"]
+        assert 'tok-special">&lt;\uff5cDSML\uff5c&gt;' not in out["a"]
+        assert '<span class="tok-dsml">&lt;\uff5cDSML\uff5c invoke name=&quot;read&quot;&gt;</span>' in out["a"]
+        assert '<span class="tok-special">&lt;\uff5cend_of_sentence\uff5c&gt;</span>' in out["a"]
+        assert '<span class="tok-think-tag"><span class="tok-think-tag">' not in out["b"]
+        assert "<script>" not in out["b"]
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in out["b"]
+        assert '<span class="tok-think-body">unclosed &amp;lt;think&amp;gt; literal</span>' in out["c"]
+
