@@ -496,7 +496,7 @@ def build_peft_adapter_config(
     *,
     base_model_name: str = "DeepSeek-V4.1-Flash-1214",
 ) -> dict[str, Any]:
-    """Build PEFT `adapter_config.json` matching `merge_ds1017_v3.py` and Tinker export."""
+    """Build flat PEFT `adapter_config.json` metadata for the exported LoRA adapter."""
     target_modules: list[str] = []
     if any(k.endswith(".wq_a.weight") for k in lora.target_map):
         target_modules.extend(["wq_a", "wkv", "wo_b"])

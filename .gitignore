@@ -14,4 +14,4 @@ checkpoints/
 *.bundle
 *.pt
 .DS_Store
-cyber-v3-ds-transfer/
+*-transfer/

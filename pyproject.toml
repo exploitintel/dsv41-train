@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dsv41-train"
-version = "0.1.0"
-description = "Local LoRA SFT suite for DeepSeek-V4.1-Flash-1017 on 8x NVIDIA DGX Spark"
+version = "0.2.0"
+description = "Distributed 8-node and 4-node NVIDIA DGX Spark LoRA SFT trainer for DeepSeek-V4.1-Flash up to 256K context"
 readme = "README.md"
 license = {text = "MIT"}
 authors = [{name = "Exploit Intel", email = "dev@exploit-intel.com"}]

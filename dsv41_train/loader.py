@@ -1,4 +1,4 @@
-"""Streaming, rank-sharded safetensors loader for DeepSeek-V4.1-Flash-1017.
+"""Streaming, rank-sharded safetensors loader for DeepSeek-V4.1-Flash.
 
 Streams only the tensors (and exact row slices for Engram and vocab-parallel head.weight)
 owned by this rank into the destination device through a single reusable 64 MiB CPU
