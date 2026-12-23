@@ -1,5 +1,5 @@
 """Exact tensor classification, EP/VP/Engram sharding rules, and PEFT LoRA target mapping
-for DeepSeek-V4.1-Flash-1017.
+for DeepSeek-V4.1-Flash.
 """
 
 from __future__ import annotations
@@ -142,7 +142,7 @@ def lora_target_map(
     train_attn: bool = True,
     train_unembed: bool = True,
 ) -> dict[str, str]:
-    """Return {checkpoint_weight_key: peft_module_name} matching merge_ds1017_v3.py exactly.
+    """Return `{checkpoint_weight_key: peft_module_name}` for the flat PEFT export contract.
 
     PEFT safetensors files written by dsv41-train must use flat keys
     `<peft_module_name>.lora_A.weight` and `<peft_module_name>.lora_B.weight`

@@ -1,6 +1,6 @@
 # Rules for agents in dsv41-train
 
-Read `README.md`, `docs/architecture-spec.md`, `docs/handoff.md`, and `docs/audit-spark-ds41f.md` before changing code.
+Read `README.md`, `docs/operations.md`, and `docs/architecture-spec.md` before changing code.
 
 ## Cluster safety
 
@@ -22,8 +22,8 @@ Read `README.md`, `docs/architecture-spec.md`, `docs/handoff.md`, and `docs/audi
 
 ## Verification and style
 
-6. Every milestone ends with a runnable gate (five gates total: Gate 0 through Gate 4). Never claim
-   a kernel, step, or UI change works without measured numbers or live verification.
+6. Verify changes against the qualification gates (`gate0` through `gate3`) and `pytest -v`. Never
+   claim a kernel, step, or UI change works without measured numbers or live verification.
 7. Plain hyphens only in all files, commits, and replies. No em dashes or en dashes.
 8. Keep changes small and auditable. Run `pytest -v` and independent self-review before committing.
    Work on a topic branch; commit as `Exploit Intel <dev@exploit-intel.com>`.

@@ -1,4 +1,4 @@
-"""CLI entry point for dsv41-train: plan, smoke-test, and Gate 0 fabric/loader check."""
+"""CLI entry point for dsv41-train: plan, tokenize, smoke-test, Gates 0-3, train, and merge."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from .config import DeepSeekV41Config, TrainConfig, estimate_memory_gib
-from .dataset import load_report, make_tinker_render_fn, run_smoke_test
+from .dataset import load_report, make_tinker_render_fn, run_smoke_test, tokenize_chat_jsonl
 from .fabric import barrier, destroy_distributed, init_distributed, run_fabric_gate
 from .gate1 import run_gate1
 from .gate2 import run_gate2
@@ -91,6 +91,22 @@ def _cmd_smoke_test(args: argparse.Namespace) -> int:
         print("SMOKE TEST MEMORY PLAN REFUSED", file=sys.stderr)
         return 2
     print("SMOKE TEST OK")
+    return 0
+
+
+def _cmd_tokenize(args: argparse.Namespace) -> int:
+    summary = tokenize_chat_jsonl(
+        args.input_jsonl,
+        args.output_jsonl,
+        model_dir=args.model_dir,
+        thinking_mode=args.thinking_mode,
+        drop_thinking=args.drop_prior_thinking,
+        reasoning_effort=args.reasoning_effort,
+        train_on=args.train_on,
+        max_seq_len=args.max_seq_len,
+        overlong=args.overlong,
+    )
+    print(json.dumps(summary, indent=2))
     return 0
 
 
@@ -306,13 +322,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--available-gib", type=float, default=112.0)
     p_plan.set_defaults(func=_cmd_plan)
 
-    p_smoke = sub.add_parser("smoke-test", help="Verify tinker-ai-skill dataset hashes, provenance, and memory plan")
+    p_tok = sub.add_parser(
+        "tokenize",
+        help="Convert chat messages JSONL into pre-tokenized {ids, loss_weights} JSONL inside spark-ds41f:1214",
+    )
+    p_tok.add_argument("--model-dir", type=Path, required=True, help="DeepSeek-V4.1-Flash checkpoint/tokenizer dir")
+    p_tok.add_argument("--input-jsonl", type=Path, required=True, help="Input chat JSONL (messages + optional tools)")
+    p_tok.add_argument("--output-jsonl", type=Path, required=True, help="Output pre-tokenized JSONL")
+    p_tok.add_argument("--thinking-mode", choices=["thinking", "chat"], default="thinking")
+    p_tok.add_argument(
+        "--reasoning-effort",
+        default=None,
+        help="Optional V4.1 reasoning effort (minimal|low|medium|high|xhigh|max|ultra|none or 1..100)",
+    )
+    p_tok.add_argument(
+        "--drop-prior-thinking",
+        action="store_true",
+        help="Drop reasoning_content before the final user turn on non-tool conversations",
+    )
+    p_tok.add_argument(
+        "--train-on",
+        choices=["all-assistant", "last-assistant"],
+        default="all-assistant",
+        help="Supervise every assistant turn (default) or only assistant turns after the last user message",
+    )
+    p_tok.add_argument("--max-seq-len", type=int, default=262_144)
+    p_tok.add_argument(
+        "--overlong",
+        choices=["error", "skip", "truncate"],
+        default="error",
+        help="How to handle sequences exceeding --max-seq-len (default: error)",
+    )
+    p_tok.set_defaults(func=_cmd_tokenize)
+
+    p_smoke = sub.add_parser("smoke-test", help="Verify dataset report SHA-256 hashes, provenance, and memory plan")
     p_smoke.add_argument("--data-dir", type=Path, required=True)
     p_smoke.add_argument("--name", required=True)
     p_smoke.add_argument("--world-size", type=int, default=8)
     p_smoke.add_argument("--batch-size", type=int, default=4)
     p_smoke.add_argument("--epochs", type=int, default=2)
-    p_smoke.add_argument("--render", action="store_true", help="Render every row via tinker-cookbook")
+    p_smoke.add_argument("--render", action="store_true", help="Render every row via tinker-cookbook when installed")
     p_smoke.set_defaults(func=_cmd_smoke_test)
 
     p_g0 = sub.add_parser("gate0", help="Run Gate 0: NCCL fabric check + sharded checkpoint load")
@@ -372,8 +421,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr = sub.add_parser("train", help="Run distributed LoRA SFT training and export flat PEFT adapter")
     p_tr.add_argument("--model-dir", type=Path, required=True)
     p_tr.add_argument("--output-dir", type=Path, required=True)
-    p_tr.add_argument("--data-dir", type=Path, default=None, help="Tinker dataset dir containing <name>.{train,val}.jsonl + report")
-    p_tr.add_argument("--name", default=None, help="Dataset name prefix matching prepare_candidate.py")
+    p_tr.add_argument("--data-dir", type=Path, default=None, help="Optional bundle dir containing <name>.{train,val}.jsonl + <name>.report.json")
+    p_tr.add_argument("--name", default=None, help="Dataset name prefix when using --data-dir")
     p_tr.add_argument("--train-tokens-jsonl", type=Path, default=None, help="Pre-tokenized train JSONL (ids + loss_weights)")
     p_tr.add_argument("--val-tokens-jsonl", type=Path, default=None, help="Optional pre-tokenized val JSONL")
     p_tr.add_argument("--resume-from", type=Path, default=None, help="Checkpoint dir to resume from")
@@ -392,7 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--loss-weighting",
         choices=["example", "token"],
         default="example",
-        help="Per-example equal weighting (matches Tinker cyber-v3-ds) or raw token-weighted NLL",
+        help="Per-example equal weighting (1 / active_rows per batch, default) or raw token-weighted NLL",
     )
     p_tr.add_argument("--warmup-steps", type=int, default=0)
     p_tr.add_argument("--max-grad-norm", type=float, default=1.0)

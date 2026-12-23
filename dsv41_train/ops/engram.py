@@ -329,7 +329,7 @@ def _load_engram_assets(
     base_table_size: int,
     compressed_vocab_size: int,
 ) -> tuple[Any, Any]:
-    """Load and cache `(token_map, geometry)` from native `engram_hash` for a 1017 checkpoint."""
+    """Load and cache `(token_map, geometry)` from native `engram_hash` for a DeepSeek-V4.1 checkpoint."""
     engram_mod = _import_engram_hash_module()
     from transformers import AutoTokenizer
 
@@ -353,7 +353,7 @@ def compute_engram_hashes_from_geometry(
     geometry: Any,
     cfg: DeepSeekV41Config,
 ) -> tuple[dict[int, Any], Any]:
-    """Compute exact 1017 Engram hashes matching `tilelang/engram_hash.py` bit-for-bit."""
+    """Compute exact DeepSeek-V4.1 Engram hashes matching `tilelang/engram_hash.py` bit-for-bit."""
     import torch
 
     if tuple(geometry.num_embeddings) != tuple(cfg.engram_num_embeddings):
@@ -424,7 +424,7 @@ def compute_engram_hashes_1017(
     model_dir: str | Path,
     cfg: DeepSeekV41Config,
 ) -> tuple[dict[int, Any], Any]:
-    """Compute exact 1017 Engram hashes using native `tilelang/engram_hash.py` geometry + token map.
+    """Compute exact DeepSeek-V4.1 Engram hashes using native `engram_hash` geometry + token map.
 
     Returns `(hashes_by_layer: dict[int, Tensor[T, 24] int64], token_mask: Tensor[T] bool)`
     where `token_mask` is False on image sentinel tokens (`129264`).
@@ -447,7 +447,7 @@ def compute_engram_hashes_synthetic(
     max_ngram_size: int = 4,
     pad_token_id: int = 2,
 ) -> Any:
-    """Deterministic synthetic n-gram hash for unit tests when `b12x` / real 1017 tokenizer is absent."""
+    """Deterministic synthetic n-gram hash for unit tests when native DeepSeek-V4.1 tokenizer is absent."""
     import torch
 
     t = input_ids.shape[0]

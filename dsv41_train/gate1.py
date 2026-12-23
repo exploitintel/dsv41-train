@@ -72,7 +72,7 @@ def run_gate1(
     check_zero_lora: bool = True,
     allow_synthetic_engram: bool = False,
 ) -> dict[str, Any]:
-    """Load sharded 1017 weights, evaluate step-0 NLL, and verify zero-init LoRA bit-identity."""
+    """Load sharded weights, evaluate step-0 NLL, and verify zero-init LoRA bit-identity."""
     import torch
 
     cfg = DeepSeekV41Config.from_model_dir(model_dir)

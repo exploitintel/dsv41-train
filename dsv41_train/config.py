@@ -1,4 +1,4 @@
-"""Model, training, and 256K-context memory-plan configuration for DeepSeek-V4.1-Flash-1017."""
+"""Model, training, and 256K-context memory-plan configuration for DeepSeek-V4.1-Flash."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def spill_boundaries_default() -> str:
 
 @dataclass(frozen=True)
 class DeepSeekV41Config:
-    """Exact text + quantization configuration of DeepSeek-V4.1-Flash-1017."""
+    """Exact text + quantization configuration of DeepSeek-V4.1-Flash (`1214` / `1017`)."""
 
     vocab_size: int = 129_280
     hidden_size: int = 5_120
@@ -166,7 +166,7 @@ class DeepSeekV41Config:
 
 @dataclass(frozen=True)
 class TrainConfig:
-    """Default hyperparameters matching cyber-v3-ds (tinker-ai-skill)."""
+    """Training, sharding, and unified-memory execution configuration."""
 
     world_size: int = 8
     max_seq_len: int = 262_144

@@ -35,7 +35,7 @@ class LoRAPair:
 
 
 class LoRAAdapter:
-    """Exact 121-target attention + unembed LoRA adapter matching merge_ds1017_v3.py."""
+    """121-target attention + unembed LoRA adapter (`wq_a`, `wkv`, `wo_b`, and `head.weight`)."""
 
     def __init__(
         self,
@@ -1820,8 +1820,7 @@ class DeepSeekV41Model:
     ) -> tuple[Any, float, float]:
         """Compute exact next-token masked NLL loss for a sequence `(input_ids [T], loss_weights [T])`.
 
-        Follows tinker-ai-skill shifting: position `t` predicts `input_ids[t + 1]` weighted by
-        `loss_weights[t + 1]` for `t in 0 .. T - 2`.
+        Position `t` predicts `input_ids[t + 1]` weighted by `loss_weights[t + 1]` for `t in 0 .. T - 2`.
         """
         full_len = int(input_ids.shape[0])
         if full_len < 2:

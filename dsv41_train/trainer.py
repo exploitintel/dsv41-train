@@ -1,4 +1,4 @@
-"""Drop-in local LoRA SFT trainer for DeepSeek-V4.1-Flash-1017 matching tinker-ai-skill."""
+"""Distributed LoRA SFT trainer for DeepSeek-V4.1-Flash up to 256K context."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def linear_lr_for_step(
     warmup_steps: int = 0,
     schedule: str = "linear",
 ) -> float:
-    """Compute Tinker-compatible learning rate for 0-indexed optimizer `step`."""
+    """Compute learning rate for 0-indexed optimizer `step` (`linear`, `cosine`, or `constant`)."""
     if total_steps <= 0:
         return base_lr
     if warmup_steps > 0 and step < warmup_steps:
@@ -62,7 +62,7 @@ def linear_lr_for_step(
         denom = max(1, total_steps - warmup_steps)
         progress = min(1.0, max(0.0, float(step - warmup_steps) / float(denom)))
         return base_lr * 0.5 * (1.0 + math.cos(math.pi * progress))
-    # Default: linear decay matching tinker-ai-skill (`lr * (1 - step / total_steps)`).
+    # Default: linear decay (`lr * (1 - step / total_steps)`).
     denom = max(1, total_steps - warmup_steps)
     progress = min(1.0, max(0.0, float(step - warmup_steps) / float(denom)))
     return base_lr * max(0.0, 1.0 - progress)
@@ -383,7 +383,7 @@ def run_training(
     wandb_run_name: str | None = None,
     check_memory_plan: bool = True,
 ) -> dict[str, Any]:
-    """Run full distributed LoRA SFT training loop on `DeepSeek-V4.1-Flash-1017`."""
+    """Run full distributed LoRA SFT training loop on `DeepSeek-V4.1-Flash`."""
     import torch
 
     cfg = DeepSeekV41Config.from_model_dir(model_dir)
@@ -711,7 +711,7 @@ def run_training(
         assert batch_rows is not None
 
         # Loss weighting across microbatches in this step:
-        # - "example" (Tinker cyber-v3-ds parity): each active row has equal weight 1 / active_rows.
+        # - "example" (default): each active row has equal weight 1 / active_rows.
         # - "token": exact token-weighted NLL across the batch (loss_scale = rw_sum / total_w_step).
         row_weights = [sum(float(w) for w in r.loss_weights[1:] if w > 0.0) for r in batch_rows]
         total_w_step = sum(row_weights)

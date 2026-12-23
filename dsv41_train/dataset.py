@@ -1,13 +1,17 @@
-"""Drop-in dataset reader and offline smoke-test matching tinker-ai-skill's dataset contract."""
+"""Dataset readers, native DeepSeek-V4.1 chat JSONL tokenizer, and offline provenance smoke-test."""
 
 from __future__ import annotations
 
+import copy
+from collections.abc import Callable, Iterator, Mapping
 import hashlib
 import json
+import math
+import os
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
 DEFAULT_MODEL_PREFIX = "deepseek-ai/DeepSeek-V4.1-Flash-"
 DEFAULT_RENDERER = "deepseekv4_1"
@@ -33,7 +37,7 @@ def sha256_file(path: str | Path) -> str:
 
 @dataclass(frozen=True)
 class DatasetReport:
-    """Parsed `<name>.report.json` produced by tinker-ai-skill / prepare_candidate.py."""
+    """Parsed `<name>.report.json` dataset provenance manifest."""
 
     path: Path
     raw: dict[str, Any]
@@ -265,7 +269,7 @@ def _length_percentiles(lengths: list[int]) -> dict[str, int]:
     return {
         "min": s[0],
         "p50": s[n // 2],
-        "p95": s[min(n - 1, int(0.95 * (n - 1)))],
+        "p95": s[min(n - 1, round(0.95 * (n - 1)))],
         "max": s[-1],
     }
 
@@ -357,4 +361,388 @@ def run_smoke_test(
         "total_steps": steps_per_epoch * epochs,
         "rendered": render_fn is not None,
         "splits": split_stats,
+    }
+
+
+_TRAINING_ONLY_MSG_KEYS = frozenset({"trainable", "weight", "loss_weight"})
+_VALID_THINKING_MODES = ("thinking", "chat")
+_VALID_TRAIN_ON = ("all-assistant", "last-assistant")
+_VALID_OVERLONG_MODES = ("error", "skip", "truncate")
+
+
+def canonicalize_chat_messages(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[float]]:
+    """Normalize OpenAI / Anthropic / structured-block chat messages for V4.1 encoding.
+
+    Supports both string `content` + `reasoning_content`/`reasoning` and structured assistant
+    content blocks (`[{"type": "thinking", "thinking": "..."}, {"type": "text", "text": "..."}]`),
+    plus optional per-assistant-turn supervision controls (`trainable: bool`, `weight: float`).
+    Returns `(normalized_messages, assistant_weights)`.
+    """
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("row must contain a non-empty 'messages' list")
+
+    normalized: list[dict[str, Any]] = []
+    assistant_weights: list[float] = []
+
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, Mapping):
+            raise ValueError(f"message {idx}: expected object, got {type(msg).__name__}")
+        role = msg.get("role")
+        if not isinstance(role, str) or not role:
+            raise ValueError(f"message {idx}: missing or invalid 'role'")
+
+        clean = {k: copy.deepcopy(v) for k, v in msg.items() if k not in _TRAINING_ONLY_MSG_KEYS}
+        if role == "assistant":
+            raw_trainable = msg.get("trainable")
+            if raw_trainable is not None and not isinstance(raw_trainable, bool):
+                raise ValueError(
+                    f"message {idx}: 'trainable' must be a boolean when provided, got {raw_trainable!r}"
+                )
+            if raw_trainable is False:
+                w = 0.0
+            elif msg.get("weight") is not None:
+                w = float(msg["weight"])
+            elif msg.get("loss_weight") is not None:
+                w = float(msg["loss_weight"])
+            else:
+                w = 1.0
+            if not math.isfinite(w) or w < 0.0:
+                raise ValueError(f"message {idx}: assistant weight must be finite and >= 0, got {w}")
+
+            raw_content = clean.get("content")
+            if isinstance(raw_content, list):
+                think_parts: list[str] = []
+                text_parts: list[str] = []
+                for b_idx, block in enumerate(raw_content):
+                    if not isinstance(block, Mapping):
+                        raise ValueError(
+                            f"message {idx} block {b_idx}: expected object, got {type(block).__name__}"
+                        )
+                    b_type = block.get("type")
+                    if b_type in ("thinking", "reasoning"):
+                        val = (
+                            block.get("thinking")
+                            if block.get("thinking") is not None
+                            else block.get("text")
+                        )
+                        if val:
+                            think_parts.append(str(val))
+                    elif b_type in ("text", "output_text"):
+                        val = block.get("text")
+                        if val:
+                            text_parts.append(str(val))
+                    else:
+                        raise ValueError(
+                            f"message {idx} block {b_idx}: unsupported assistant block type {b_type!r}"
+                        )
+                think_joined = "\n\n".join(think_parts)
+                clean["content"] = "\n\n".join(text_parts)
+                if think_joined:
+                    existing_rc = clean.get("reasoning_content")
+                    existing_r = clean.get("reasoning")
+                    if existing_rc:
+                        clean["reasoning_content"] = f"{existing_rc}\n\n{think_joined}"
+                    elif existing_r:
+                        clean["reasoning"] = f"{existing_r}\n\n{think_joined}"
+                    else:
+                        clean["reasoning_content"] = think_joined
+            elif raw_content is None:
+                clean["content"] = ""
+            assistant_weights.append(w)
+        else:
+            if clean.get("content") is None:
+                clean["content"] = ""
+
+        normalized.append(clean)
+
+    if not assistant_weights:
+        raise ValueError("conversation contains no assistant messages to supervise")
+    return normalized, assistant_weights
+
+
+RowEncodeFn = Callable[[dict[str, Any]], tuple[list[int], list[float]]]
+
+
+def make_deepseek_v41_row_encoder(
+    model_dir: str | Path,
+    *,
+    thinking_mode: str = "thinking",
+    drop_thinking: bool = False,
+    reasoning_effort: str | int | None = None,
+    train_on: str = "all-assistant",
+) -> RowEncodeFn:
+    """Build a serving-identical DeepSeek-V4.1 row tokenizer inside `spark-ds41f:1214`.
+
+    Uses `vllm.tokenizers.deepseek_v41.DeepseekV41Tokenizer` and `deepseek_v41_encoding`
+    (including `_ControlSpellings` protection so literal `<think>` / `<|DSML|>` strings in user
+    or tool outputs encode as plain text identically to live vLLM serving).
+    """
+    if thinking_mode not in _VALID_THINKING_MODES:
+        raise ValueError(f"thinking_mode must be one of {_VALID_THINKING_MODES}, got {thinking_mode!r}")
+    if train_on not in _VALID_TRAIN_ON:
+        raise ValueError(f"train_on must be one of {_VALID_TRAIN_ON}, got {train_on!r}")
+
+    try:
+        import vllm.tokenizers.deepseek_v41 as d41
+        import vllm.tokenizers.deepseek_v41_encoding as enc
+    except ImportError as exc:
+        raise ImportError(
+            "Native DeepSeek-V4.1 tokenization requires vllm.tokenizers.deepseek_v41 "
+            "(run `python3 -m dsv41_train.cli tokenize` inside the `spark-ds41f:1214` container)."
+        ) from exc
+
+    tok = d41.DeepseekV41Tokenizer.from_pretrained(str(model_dir))
+    added_vocab = tok.get_added_vocab()
+    template_controls = d41._compile_trie_regex(list(added_vocab))
+    text_spellings = d41._ControlSpellings.compile(
+        [s for s in added_vocab if s != enc.IMAGE_PLACEHOLDER]
+    )
+    asst_spellings = d41._ControlSpellings.compile(
+        [
+            s
+            for s in added_vocab
+            if s != enc.IMAGE_PLACEHOLDER and s not in d41._ASSISTANT_SPECIAL_TOKENS
+        ]
+    )
+    plain_enc_holder: list[Any] = []
+
+    def _encode_piece(piece: str, controls: Any) -> list[int]:
+        if not piece:
+            return []
+        if not controls.active:
+            return list(tok.encode(piece, add_special_tokens=False))
+        assert template_controls is not None
+        if not plain_enc_holder:
+            plain_enc_holder.append(d41._plain_text_encoder(tok))
+        plain_enc = plain_enc_holder[0]
+        pieces: list[int | str] = []
+        pos = 0
+        for match in template_controls.finditer(piece):
+            if match.start() > pos:
+                pieces.append(controls.restore(piece[pos : match.start()]))
+            pieces.append(added_vocab[match.group(0)])
+            pos = match.end()
+        if pos < len(piece):
+            pieces.append(controls.restore(piece[pos:]))
+        text_list = [p for p in pieces if isinstance(p, str)]
+        encoded_texts = iter(plain_enc(text_list)) if text_list else iter(())
+        out_ids: list[int] = []
+        for item in pieces:
+            if isinstance(item, str):
+                out_ids.extend(next(encoded_texts))
+            else:
+                out_ids.append(item)
+        return out_ids
+
+    def encode_row(row: dict[str, Any]) -> tuple[list[int], list[float]]:
+        if not isinstance(row, Mapping):
+            raise ValueError(f"JSONL row must be an object, got {type(row).__name__}")
+        norm_msgs, asst_weights = canonicalize_chat_messages(row.get("messages"))  # type: ignore[arg-type]
+        tools = row.get("tools")
+        response_format = row.get("response_format")
+
+        row_mode = row.get("thinking_mode") or thinking_mode
+        if row_mode not in _VALID_THINKING_MODES:
+            raise ValueError(f"invalid row thinking_mode={row_mode!r}")
+        is_thinking = row_mode == "thinking"
+
+        raw_effort = (
+            row.get("reasoning_effort")
+            if row.get("reasoning_effort") is not None
+            else reasoning_effort
+        )
+        if raw_effort == "none":
+            is_thinking = False
+            eff_val: str | int | None = None
+        elif raw_effort is None:
+            eff_val = "high" if is_thinking else None
+        elif isinstance(raw_effort, str) and raw_effort.isdigit():
+            eff_val = int(raw_effort)
+        else:
+            eff_val = raw_effort
+
+        controls = d41._ControlSpellings(text_spellings, asst_spellings)
+        p_msgs, p_tools, p_rf = controls.protect(norm_msgs, copy.deepcopy(tools), copy.deepcopy(response_format))
+        conv = d41._normalize_messages(p_msgs)
+        enc.insert_system_prompt_fields(conv, p_tools, p_rf)
+        merged = enc.sort_tool_results_by_call_order(enc.merge_tool_messages(conv))
+
+        eff_drop = bool(drop_thinking) and not any(m.get("tools") for m in merged)
+        last_u = enc.find_last_user_index(merged)
+        if is_thinking and eff_drop:
+            merged = enc._drop_thinking_messages(merged, last_user_idx=last_u)
+            last_u = enc.find_last_user_index(merged)
+
+        tool_cat: dict[str, dict[str, Any]] = {}
+        collect_fn = getattr(enc, "_collect_tools", None)
+        if callable(collect_fn):
+            for m in merged:
+                if m.get("tools"):
+                    _, mc = collect_fn(m["tools"])
+                    tool_cat.update(mc)
+
+        ids = _encode_piece(enc.bos_token, controls)
+        lw = [0.0] * len(ids)
+        asst_cursor = 0
+        eff_mode_str = "thinking" if is_thinking else "chat"
+
+        for i, m in enumerate(merged):
+            seg = enc.render_message(
+                i,
+                merged,
+                thinking_mode=eff_mode_str,
+                drop_thinking=eff_drop,
+                reasoning_effort=eff_val,
+                last_user_idx=last_u,
+                tool_catalog=tool_cat,
+            )
+            seg_ids = _encode_piece(seg, controls)
+            if m.get("role") == "assistant":
+                if asst_cursor >= len(asst_weights):
+                    raise RuntimeError("assistant message count mismatch after tool merge")
+                base_w = asst_weights[asst_cursor]
+                asst_cursor += 1
+                w = base_w if (train_on == "all-assistant" or i > last_u) else 0.0
+            else:
+                w = 0.0
+            ids.extend(seg_ids)
+            lw.extend([float(w)] * len(seg_ids))
+
+        if asst_cursor != len(asst_weights):
+            raise RuntimeError(
+                f"expected {len(asst_weights)} assistant turns after merge, rendered {asst_cursor}"
+            )
+        return ids, lw
+
+    return encode_row
+
+
+def tokenize_chat_jsonl(
+    input_jsonl: str | Path,
+    output_jsonl: str | Path,
+    *,
+    model_dir: str | Path | None = None,
+    thinking_mode: str = "thinking",
+    drop_thinking: bool = False,
+    reasoning_effort: str | int | None = None,
+    train_on: str = "all-assistant",
+    max_seq_len: int = 262_144,
+    overlong: str = "error",
+    encode_row_fn: RowEncodeFn | None = None,
+) -> dict[str, Any]:
+    """Convert chat JSONL (`messages` + optional `tools`) into pre-tokenized `{ids, loss_weights}` JSONL."""
+    if overlong not in _VALID_OVERLONG_MODES:
+        raise ValueError(f"overlong must be one of {_VALID_OVERLONG_MODES}, got {overlong!r}")
+    if max_seq_len < 2:
+        raise ValueError(f"max_seq_len must be >= 2, got {max_seq_len}")
+    if thinking_mode not in _VALID_THINKING_MODES:
+        raise ValueError(f"thinking_mode must be one of {_VALID_THINKING_MODES}, got {thinking_mode!r}")
+    if train_on not in _VALID_TRAIN_ON:
+        raise ValueError(f"train_on must be one of {_VALID_TRAIN_ON}, got {train_on!r}")
+
+    in_path = Path(input_jsonl)
+    out_path = Path(output_jsonl)
+    if not in_path.is_file():
+        raise FileNotFoundError(f"input chat JSONL not found: {in_path}")
+    if in_path.resolve() == out_path.resolve():
+        raise ValueError(f"input_jsonl and output_jsonl must be distinct paths (got {in_path})")
+
+    if encode_row_fn is None:
+        if model_dir is None:
+            raise ValueError("model_dir is required when encode_row_fn is not provided")
+        encode_row_fn = make_deepseek_v41_row_encoder(
+            model_dir,
+            thinking_mode=thinking_mode,
+            drop_thinking=drop_thinking,
+            reasoning_effort=reasoning_effort,
+            train_on=train_on,
+        )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
+
+    rows_in = 0
+    rows_written = 0
+    rows_skipped_overlong = 0
+    rows_truncated = 0
+    total_tokens = 0
+    total_loss_tokens = 0.0
+    lengths: list[int] = []
+
+    try:
+        with in_path.open("r", encoding="utf-8") as fin, tmp_path.open("w", encoding="utf-8") as fout:
+            for line_no, raw_line in enumerate(fin, 1):
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                rows_in += 1
+                try:
+                    row = json.loads(stripped)
+                    ids, lw = encode_row_fn(row)
+                except Exception as exc:
+                    raise ValueError(f"{in_path}:{line_no}: {exc}") from exc
+
+                if len(ids) != len(lw):
+                    raise ValueError(
+                        f"{in_path}:{line_no}: ids/loss_weights length mismatch ({len(ids)} != {len(lw)})"
+                    )
+                if len(ids) < 2:
+                    raise ValueError(f"{in_path}:{line_no}: sequence must have >= 2 tokens, got {len(ids)}")
+
+                if len(ids) > max_seq_len:
+                    if overlong == "error":
+                        raise ValueError(
+                            f"{in_path}:{line_no}: sequence length {len(ids)} exceeds max_seq_len={max_seq_len} "
+                            "(pass --overlong skip or --overlong truncate to handle overlong rows)"
+                        )
+                    if overlong == "skip":
+                        rows_skipped_overlong += 1
+                        continue
+                    ids = ids[:max_seq_len]
+                    lw = lw[:max_seq_len]
+                    rows_truncated += 1
+
+                row_loss = sum(float(w) for w in lw[1:] if w > 0.0)
+                if row_loss <= 0.0:
+                    raise ValueError(
+                        f"{in_path}:{line_no}: zero supervised target tokens after masking "
+                        f"(length={len(ids)}, train_on={train_on!r})"
+                    )
+
+                fout.write(json.dumps({"ids": ids, "loss_weights": lw}, separators=(",", ":")) + "\n")
+                rows_written += 1
+                total_tokens += len(ids)
+                total_loss_tokens += row_loss
+                lengths.append(len(ids))
+
+            fout.flush()
+            os.fsync(fout.fileno())
+
+        if rows_written == 0:
+            raise ValueError(f"no valid rows written from {in_path} (rows_in={rows_in})")
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+    return {
+        "input_jsonl": str(in_path),
+        "output_jsonl": str(out_path),
+        "rows_in": rows_in,
+        "rows_written": rows_written,
+        "rows_skipped_overlong": rows_skipped_overlong,
+        "rows_truncated": rows_truncated,
+        "total_tokens": total_tokens,
+        "loss_tokens": round(total_loss_tokens, 3),
+        "max_seq_len": max_seq_len,
+        "thinking_mode": thinking_mode,
+        "drop_prior_thinking": bool(drop_thinking),
+        "train_on": train_on,
+        "length_percentiles": _length_percentiles(lengths),
     }

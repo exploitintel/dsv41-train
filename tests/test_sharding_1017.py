@@ -38,13 +38,13 @@ def _write_raw_safetensors(path: Path, tensors: dict[str, tuple[str, tuple[int, 
             f.write(c)
 
 
-def test_lora_target_map_matches_merge_ds1017_v3_exactly() -> None:
+def test_lora_target_map_matches_flat_peft_contract() -> None:
     cfg = DeepSeekV41Config()
     targets = lora_target_map(cfg, train_attn=True, train_unembed=True)
     assert len(targets) == 121
     assert targets["head.weight"] == "base_model.model.model.lm_head"
 
-    # Verify exact prefix and flat .lora_A.weight / .lora_B.weight roundtrip as in merge_ds1017_v3.py
+    # Verify exact prefix and flat .lora_A.weight / .lora_B.weight roundtrip
     akeys = []
     for mod in targets.values():
         akeys.append(f"{mod}.lora_A.weight")

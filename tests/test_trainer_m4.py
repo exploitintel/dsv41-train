@@ -1,4 +1,4 @@
-"""Comprehensive M4 tests: flat PEFT export matching merge_ds1017_v3.py, linear LR schedule,
+"""Comprehensive M4 tests: flat PEFT export contract, linear LR schedule,
 single-rank training convergence, bit-exact checkpoint resume, and real 2-rank distributed training.
 """
 
@@ -31,8 +31,8 @@ from tests.test_backward_m3 import (  # noqa: E402
 )
 
 
-def _merge_ds1017_v3_map_keys(akeys: list[str]) -> dict[str, str]:
-    """Exact target mapping logic copied verbatim from merge_ds1017_v3.py:29-39."""
+def _flat_peft_map_keys(akeys: list[str]) -> dict[str, str]:
+    """Map flat PEFT `<module>.lora_{A,B}.weight` keys back to base checkpoint weight keys."""
     targets: dict[str, str] = {}
     for k in akeys:
         assert ".default." not in k, f"unexpected .default. infix in {k}"
@@ -48,9 +48,9 @@ def _merge_ds1017_v3_map_keys(akeys: list[str]) -> dict[str, str]:
     return targets
 
 
-def test_peft_export_matches_merge_ds1017_v3_contract(tmp_path: Path) -> None:
-    """Exported PEFT config + safetensors must map 100% cleanly through merge_ds1017_v3.py's exact parser."""
-    # Full 40-layer 1017 target set (rank=2 to keep test instant while checking all 121 targets / 242 tensors!).
+def test_peft_export_matches_flat_peft_contract(tmp_path: Path) -> None:
+    """Exported PEFT config + safetensors must map 100% cleanly across all 121 targets / 242 tensors."""
+    # Full 40-layer target set (rank=2 to keep test instant while checking all 121 targets / 242 tensors!).
     cfg_40 = DeepSeekV41Config(
         hidden_size=64,
         q_lora_rank=32,
@@ -74,7 +74,7 @@ def test_peft_export_matches_merge_ds1017_v3_contract(tmp_path: Path) -> None:
     _data_start, hdr = read_safetensors_header(st_path)
     akeys = [k for k in hdr if k != "__metadata__"]
     assert len(akeys) == 242
-    mapped = _merge_ds1017_v3_map_keys(akeys)
+    mapped = _flat_peft_map_keys(akeys)
     assert len(mapped) == 121
     assert mapped["head.weight"] == "base_model.model.model.lm_head"
     assert mapped["layers.39.attn.wo_b.weight"] == "base_model.model.model.layers.39.self_attn.wo_b"
@@ -158,12 +158,12 @@ def test_linear_lr_schedule_and_single_rank_training_decreases_loss(tmp_path: Pa
     assert step_recs[-1]["train_mean_nll"] < step_recs[0]["train_mean_nll"]
     assert summary["final_val_nll"] < summary["step0_val_nll"]
 
-    # Both intermediate checkpoint and final export must be merge_ds1017_v3-compatible.
+    # Both intermediate checkpoint and final export must satisfy the flat PEFT key contract.
     for ckpt in (run_dir / "checkpoints" / "step-000002", run_dir / "checkpoints" / "final"):
         assert (ckpt / "adapter_config.json").is_file()
         assert (ckpt / "adapter_model.safetensors").is_file()
         sd = load_safetensors_file(ckpt / "adapter_model.safetensors")
-        assert len(_merge_ds1017_v3_map_keys(list(sd.keys()))) == 13
+        assert len(_flat_peft_map_keys(list(sd.keys()))) == 13
 
 
 def test_checkpoint_resume_matches_uninterrupted_training_bit_for_bit(tmp_path: Path) -> None:
